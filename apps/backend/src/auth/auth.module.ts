@@ -14,6 +14,6 @@ import { AuthService } from './auth.service';
   ],
   controllers: [AuthController],
   providers: [AuthService, AccessGuard],
-  exports: [AccessGuard],
+  exports: [AccessGuard, AuthService],
 })
 export class AuthModule {}

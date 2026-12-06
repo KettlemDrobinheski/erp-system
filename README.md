@@ -11,6 +11,7 @@ apps/
     src/
       config/     # Leitura e validação das variáveis de ambiente
       auth/       # Autenticação e gestão de sessões
+      organization/ # Empresas, filiais, vínculos, papéis e provisionamento
       health/     # Módulo de health check
       prisma/     # Integração do Prisma Client ao NestJS
     test/         # Testes HTTP e de configuração com Vitest
@@ -94,4 +95,6 @@ Os dois primeiros comandos consultam a API em execução. O lint verifica o cód
 | Yarn incorreto | Rode `corepack yarn --version` na raiz. O resultado esperado é `4.19.0`. |
 | `EPERM` ao gravar no cache global durante a instalação | Para a sessão atual do PowerShell, use `$env:YARN_ENABLE_GLOBAL_CACHE='false'` e `$env:YARN_ENABLE_MIRROR='false'`, depois repita a instalação. |
 
-Os exercícios de debugging serão acrescentados posteriormente em ambientes isolados.
+## Etapa 04
+
+Consulte [gestão multiempresa](docs/multiempresa.md) para a modelagem, as rotas e os testes, [permissões](docs/permissoes.md) para a matriz e a delegação, e [provisionamento](docs/provisionamento.md) para a primeira empresa e a administração de plataforma. As alterações sensíveis são registradas na [trilha de auditoria](docs/auditoria.md). O [planejamento do PDV](docs/pdv-fechamento.md) descreve os requisitos futuros de fechamento, conferência e relatórios.

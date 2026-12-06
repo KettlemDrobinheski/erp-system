@@ -5,6 +5,7 @@
     "build": "prisma generate && tsc -p tsconfig.build.json",
     "start": "node dist/main.js",
     "auth:bootstrap": "node dist/auth/bootstrap-user.js",
+    "org:provision": "node dist/organization/provision.cli.js",
     "test": "prisma generate && tsc --noEmit && vitest run",
     "lint": "eslint .",
     "db:generate": "prisma generate",

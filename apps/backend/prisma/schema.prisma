@@ -15,6 +15,147 @@ model User {
   disabledAt   DateTime?
   createdAt    DateTime  @default(now())
   sessions     Session[]
+  memberships  Membership[]
+  platformAdmin PlatformAdmin?
+  auditEvents  AuditEvent[]
+}
+
+enum RoleKind {
+  OWNER
+  MANAGER
+  CASHIER
+  STOCK
+  FINANCE
+  CUSTOM
+}
+
+model Company {
+  id         String       @id @default(uuid()) @db.Uuid
+  legalName  String       @db.VarChar(160)
+  tradeName  String       @db.VarChar(160)
+  document   String       @unique @db.VarChar(32)
+  email      String?      @db.VarChar(254)
+  phone      String?      @db.VarChar(32)
+  disabledAt DateTime?
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+  branches   Branch[]
+  members    Membership[]
+  roles      Role[]
+  audit      AuditEvent[]
+}
+
+model Branch {
+  companyId    String       @db.Uuid
+  id           String       @default(uuid()) @db.Uuid
+  company      Company      @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code         String       @db.VarChar(24)
+  name         String       @db.VarChar(160)
+  address      String       @db.VarChar(300)
+  email        String?      @db.VarChar(254)
+  phone        String?      @db.VarChar(32)
+  headquarters Boolean      @default(false)
+  disabledAt   DateTime?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+  members      MemberBranch[]
+  audit        AuditEvent[]
+
+  @@id([companyId, id])
+  @@unique([companyId, code])
+}
+
+model Membership {
+  companyId  String         @db.Uuid
+  id         String         @default(uuid()) @db.Uuid
+  userId     String         @db.Uuid
+  company    Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  user       User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  name       String         @db.VarChar(160)
+  phone      String?        @db.VarChar(32)
+  disabledAt DateTime?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+  roles      MemberRole[]
+  branches   MemberBranch[]
+
+  @@id([companyId, id])
+  @@unique([companyId, userId])
+  @@index([userId, disabledAt])
+}
+
+model Role {
+  companyId   String           @db.Uuid
+  id          String           @default(uuid()) @db.Uuid
+  company     Company          @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  name        String           @db.VarChar(100)
+  kind        RoleKind         @default(CUSTOM)
+  permissions RolePermission[]
+  members     MemberRole[]
+
+  @@id([companyId, id])
+  @@unique([companyId, name])
+}
+
+model Permission {
+  key   String           @id @db.VarChar(80)
+  roles RolePermission[]
+}
+
+model RolePermission {
+  companyId     String     @db.Uuid
+  roleId        String     @db.Uuid
+  permissionKey String    @db.VarChar(80)
+  role          Role       @relation(fields: [companyId, roleId], references: [companyId, id], onDelete: Restrict)
+  permission    Permission @relation(fields: [permissionKey], references: [key], onDelete: Restrict)
+
+  @@id([companyId, roleId, permissionKey])
+}
+
+model MemberRole {
+  companyId    String     @db.Uuid
+  membershipId String    @db.Uuid
+  roleId       String     @db.Uuid
+  membership   Membership @relation(fields: [companyId, membershipId], references: [companyId, id], onDelete: Restrict)
+  role         Role       @relation(fields: [companyId, roleId], references: [companyId, id], onDelete: Restrict)
+
+  @@id([companyId, membershipId, roleId])
+  @@index([companyId, roleId])
+}
+
+model MemberBranch {
+  companyId    String     @db.Uuid
+  membershipId String    @db.Uuid
+  branchId     String     @db.Uuid
+  membership   Membership @relation(fields: [companyId, membershipId], references: [companyId, id], onDelete: Restrict)
+  branch       Branch     @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+
+  @@id([companyId, membershipId, branchId])
+  @@index([companyId, branchId])
+}
+
+model PlatformAdmin {
+  userId     String    @id @db.Uuid
+  user       User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  grantedAt  DateTime  @default(now())
+  revokedAt  DateTime?
+}
+
+model AuditEvent {
+  id         String   @id @default(uuid()) @db.Uuid
+  actorId    String   @db.Uuid
+  actor      User     @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  companyId  String?  @db.Uuid
+  company    Company? @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId   String?  @db.Uuid
+  branch     Branch?  @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  action     String   @db.VarChar(80)
+  entity     String   @db.VarChar(32)
+  entityId   String   @db.Uuid
+  changes    Json
+  createdAt  DateTime @default(now())
+
+  @@index([companyId, createdAt])
 }
 
 model Session {

@@ -34,6 +34,8 @@ corepack yarn workspace @erp-system/backend db:studio
 
 O Prisma Studio é uma interface local de inspeção e edição. Abra o endereço exibido no terminal e encerre com `Ctrl+C`. A migração da Etapa 03 adiciona as tabelas `User` e `Session`, índices e a chave estrangeira entre elas. A migração inicial continua no histórico.
 
+A migração da Etapa 04 adiciona o schema multiempresa, o catálogo inicial de permissões e a proteção da trilha de auditoria. Valide-a primeiro com PostgreSQL descartável. O deploy no banco definitivo requer aprovação.
+
 Para pausar ou encerrar o ambiente, use respectivamente `docker compose --env-file apps/backend/.env stop` ou `docker compose --env-file apps/backend/.env down`. O volume nomeado `erp-system_postgres_data` guarda o diretório de dados entre inicializações. Use `up -d --wait` para retomar.
 
 ## pgAdmin no Windows

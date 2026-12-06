@@ -24,14 +24,30 @@ A API central será um monólito modular. Um único processo NestJS atende o ERP
 | Reports | Gerar consultas consolidadas e relatórios. |
 | Audit | Registrar ações relevantes com empresa, ator e data. |
 
-Na Etapa 03, `AppModule` importa `AuthModule`, que fornece login, renovação, logout e identificação do usuário. O guard de acesso valida a identidade e a sessão e expõe um principal para a futura camada de autorização. O [guia de autenticação](autenticacao.md) descreve o contrato e a operação.
+O `AuthModule` da Etapa 03 fornece login, renovação, logout e identificação do usuário. O guard de acesso valida a identidade e a sessão e fornece o principal utilizado na Etapa 04. O [guia de autenticação](autenticacao.md) descreve o contrato e a operação.
+
+O `OrganizationModule` reúne os componentes das áreas Companies, Users, Employees, Roles e Audit envolvidos na gestão de acessos. Filiais fazem parte de Companies. O provisionamento administrativo usa uma concessão de plataforma independente dos papéis empresariais. O [guia multiempresa](multiempresa.md) descreve a implementação e suas rotas.
 
 ## Isolamento por empresa
 
+### Decisão da Etapa 04 — Multi-Tenant SaaS
+
+Uma aplicação compartilhada e atualizada centralmente atende várias empresas. Cada empresa tem ambiente administrativo, configurações, funcionários, filiais e papéis próprios. Uma pessoa pode administrar mais de uma empresa quando cada vínculo a autorizar explicitamente. A administração da plataforma pertence a um domínio separado.
+
 Cada empresa será um tenant. O contexto da empresa deverá ser estabelecido pelo servidor a partir da identidade autenticada e do vínculo autorizado. Um identificador enviado pelo cliente poderá indicar a empresa desejada, desde que o servidor valide o acesso a ela.
 
-`User` tem identidade global. O vínculo futuro poderá ter uma chave composta por `userId` e `companyId`, com permissões associadas ao vínculo. As sessões guardam a identidade autenticada e os JWTs carregam apenas dados de autenticação. Rotas futuras de empresa deverão exigir a autorização do vínculo antes de consultar ou escrever dados do tenant.
+`User` tem identidade global e `Membership` é único por empresa e usuário. Papéis e filiais são associados ao vínculo por chaves compostas que incluem a empresa. As sessões e os JWTs carregam dados de autenticação. As rotas de empresa resolvem o vínculo e as permissões do usuário no servidor antes de ler ou escrever dados.
 
 O plano usa um banco e um schema compartilhados. Nos módulos futuros, os registros de domínio pertencentes a uma empresa carregarão `companyId` obrigatório. Consultas, escritas, relatórios e tarefas em segundo plano deverão filtrar ou atribuir o campo a partir do contexto autorizado. Unicidade de negócio por empresa e chaves estrangeiras compostas que incluam `companyId` deverão proteger a integridade, inclusive quando alguém conhecer o identificador de outro registro.
 
-Quando os primeiros modelos de domínio forem adicionados, os testes deverão usar dados de duas empresas e cobrir tentativas de leitura, alteração e referência cruzada. Na Etapa 2, a migração inicial registra o histórico do Prisma e o módulo Health pertence à infraestrutura, sem contexto de empresa. O [guia de persistência](persistencia.md) descreve a operação local.
+Produtos, estoque, vendas, clientes, fornecedores, financeiro e PDV deverão exigir contexto autorizado também em consultas por ID, agregações, exportações e tarefas assíncronas. Os testes de cada módulo deverão usar duas empresas e cobrir leituras, escritas e referências cruzadas. Health pertence à infraestrutura, sem contexto empresarial.
+
+### Avaliação de Row-Level Security
+
+RLS é uma camada viável para reduzir o impacto de uma consulta que omita o filtro de empresa. Políticas de leitura e escrita podem exigir o tenant da transação, com negação por padrão quando o contexto estiver ausente. A aplicação precisaria de um papel de banco sem superusuário, sem `BYPASSRLS` e separado do proprietário das tabelas. `FORCE ROW LEVEL SECURITY` também sujeita o proprietário às políticas. Integridade referencial e operações como `TRUNCATE` têm tratamento próprio. Os filtros da aplicação, o RBAC e as chaves compostas continuam necessários. [PostgreSQL 17 — Row Security Policies](https://www.postgresql.org/docs/17/ddl-rowsecurity.html)
+
+Com Prisma e pooling, a aplicação poderia definir o contexto com `set_config(..., true)` dentro de uma transação interativa e executar todas as consultas do tenant pelo cliente da mesma transação. Configuração de sessão poderia sobreviver ao empréstimo de uma conexão e atingir outro tenant. Migrations teriam conexão direta e papel próprio. Antes de aprovar RLS, seria necessário validar resolução inicial do vínculo, provisão, auditoria, tarefas assíncronas e testes de isolamento com conexões reutilizadas. A Etapa 04 opera com autorização e filtros no servidor, chaves compostas e testes com dois tenants. [Prisma — configuração com PgBouncer](https://docs.prisma.io/docs/orm/prisma-client/setup-and-configuration/databases-connections/pgbouncer) · [Prisma — pooling transacional](https://www.prisma.io/docs/postgres/database/connection-pooling)
+
+### Planejamento de segurança para produção
+
+Antes da operação comercial, avaliar RLS em uma homologação com o mesmo pool e os mesmos papéis de banco previstos para produção. A avaliação deve cobrir ausência de contexto, alternância entre tenants em conexões reaproveitadas, leitura e escrita cruzadas, provisionamento, tarefas internas, auditoria, migrações, backup e restauração. Registrar o impacto sobre latência, operação e recuperação antes de decidir pela adoção. A aplicação em produção depende dessa avaliação e de aprovação específica.
