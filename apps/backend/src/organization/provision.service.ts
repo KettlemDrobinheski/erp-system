@@ -2,6 +2,7 @@ import { ConflictException, ForbiddenException, Inject, Injectable, NotFoundExce
 import type { AuthPrincipal } from '../auth/auth.service';
 import type { Prisma, RoleKind } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { defaultMeasureUnits } from '../products/measure-units';
 import { audit } from './audit';
 import { AuthorizationService } from './authorization';
 import type { ProvisionDto } from './dto';
@@ -74,6 +75,7 @@ export class ProvisionService {
     if (!owner) throw new NotFoundException('Identidade indisponível.');
     const company = await tx.company.create({ data: input.company, select: { id: true } });
     const companyId = company.id;
+    await tx.measureUnit.createMany({ data: defaultMeasureUnits.map((unit) => ({ ...unit, companyId })) });
     const headquarters = await tx.branch.create({
       data: { ...input.headquarters, companyId, headquarters: true },
       select: { id: true },

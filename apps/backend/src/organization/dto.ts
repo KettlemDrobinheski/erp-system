@@ -4,7 +4,7 @@ import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
 import { Transform, Type as TransformType } from 'class-transformer';
 import {
   ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsDefined, IsEmail, IsIn, IsObject,
-  IsString, IsUUID, Length, Matches, MaxLength, ValidateIf, ValidateNested,
+  IsString, IsUUID, Length, Matches, MaxLength, ValidateBy, ValidateIf, ValidateNested,
 } from 'class-validator';
 import { normalizeEmail } from '../auth/auth.dto';
 import { permissions, type PermissionKey } from './permissions';
@@ -39,6 +39,15 @@ export class ContactDto {
 }
 
 export class CompanyDto extends ContactDto {
+  @ApiPropertyOptional({ type: String, default: 'America/Sao_Paulo' })
+  @ValidateIf((_, value: unknown) => value !== undefined)
+  @ValidateBy({ name: 'ianaTimeZone', validator: { validate(value: unknown) {
+    if (typeof value !== 'string' || !/^(?:UTC|[A-Za-z_]+(?:\/[A-Za-z0-9_+.-]+)+)$/.test(value)) return false;
+    try { new Intl.DateTimeFormat('pt-BR', { timeZone: value }); return true; } catch { return false; }
+  }, defaultMessage: () => 'timeZone deve ser um fuso IANA válido.' } })
+  @MaxLength(80)
+  timeZone?: string;
+
   @ApiProperty({ type: String, maxLength: 160 })
   @trim
   @IsString()

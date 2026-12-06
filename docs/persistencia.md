@@ -36,6 +36,16 @@ O Prisma Studio é uma interface local de inspeção e edição. Abra o endereç
 
 A migração da Etapa 04 adiciona o schema multiempresa, o catálogo inicial de permissões e a proteção da trilha de auditoria. Valide-a primeiro com PostgreSQL descartável. O deploy no banco definitivo requer aprovação.
 
+## Etapa 05 — Produtos, Categorias e Fornecedores
+
+A migração `20261206000300_product_catalog` cria o catálogo, as condições por filial e as promoções. A migração aditiva `20261206000400_suppliers` cria fornecedores, contatos, vínculos com produtos e condições comerciais por filial. O catálogo passa a ter 73 permissões, com preservação das concessões dos papéis existentes. Valide a restauração de um backup fora do repositório antes de aplicar migrações a um banco com dados. [Catálogo de produtos](produtos.md) · [Fornecedores](fornecedores.md)
+
+### Aviso de depreciação do driver PostgreSQL
+
+Na validação com Prisma 7.10.1 e `pg` 8.23.1 em PostgreSQL 17.12, duas consultas escalares sequenciais e duas consultas escalares agrupadas com `Promise.all` dentro de uma transação interativa terminaram sem emitir o aviso. Uma única consulta aguardada de `SupplierProduct`, com seleção das relações de fornecedor, produto, unidade e conversão, reproduziu o aviso em `PgTransaction.performIO`. O adaptador pode disparar as consultas das relações sobre a mesma conexão transacional enquanto a consulta anterior ainda está ativa. O driver 8.x enfileira essas chamadas. O PostgreSQL concluiu a operação no ensaio e a suíte passou. O driver sinaliza a retirada dessa fila no `pg` 9, o que exige validação de compatibilidade antes da atualização. [Diagnóstico no Prisma](https://github.com/prisma/orm/issues/30925) · [Planejamento do node-postgres](https://github.com/brianc/node-postgres/issues/3633)
+
+A mitigação recomendada é selecionar apenas campos escalares nas operações transacionais afetadas e carregar as relações em consultas aguardadas sequencialmente quando a leitura precisar permanecer atômica. Em seguida, repetir a reprodução com `--trace-deprecation` e a suíte de integração antes de aprovar uma atualização compatível do adaptador e do driver.
+
 Para pausar ou encerrar o ambiente, use respectivamente `docker compose --env-file apps/backend/.env stop` ou `docker compose --env-file apps/backend/.env down`. O volume nomeado `erp-system_postgres_data` guarda o diretório de dados entre inicializações. Use `up -d --wait` para retomar.
 
 ## pgAdmin no Windows

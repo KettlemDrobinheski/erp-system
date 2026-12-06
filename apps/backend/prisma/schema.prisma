@@ -18,6 +18,12 @@ model User {
   memberships  Membership[]
   platformAdmin PlatformAdmin?
   auditEvents  AuditEvent[]
+  createdProducts Product[]
+  createdPromotions ProductPromotion[]
+  productPriceEvents ProductPriceHistory[]
+  productImports ProductImport[]
+  createdSuppliers Supplier[]
+  supplierEvents SupplierHistory[]
 }
 
 enum RoleKind {
@@ -34,6 +40,7 @@ model Company {
   legalName  String       @db.VarChar(160)
   tradeName  String       @db.VarChar(160)
   document   String       @unique @db.VarChar(32)
+  timeZone   String       @default("America/Sao_Paulo") @db.VarChar(80)
   email      String?      @db.VarChar(254)
   phone      String?      @db.VarChar(32)
   disabledAt DateTime?
@@ -43,6 +50,12 @@ model Company {
   members    Membership[]
   roles      Role[]
   audit      AuditEvent[]
+  categories Category[]
+  brands Brand[]
+  measureUnits MeasureUnit[]
+  products Product[]
+  productImports ProductImport[]
+  suppliers Supplier[]
 }
 
 model Branch {
@@ -60,6 +73,9 @@ model Branch {
   updatedAt    DateTime     @updatedAt
   members      MemberBranch[]
   audit        AuditEvent[]
+  productOffers BranchProduct[]
+  supplierRules SupplierBranch[]
+  supplierEvents SupplierHistory[]
 
   @@id([companyId, id])
   @@unique([companyId, code])
@@ -156,6 +172,431 @@ model AuditEvent {
   createdAt  DateTime @default(now())
 
   @@index([companyId, createdAt])
+}
+
+enum ProductKind {
+  STANDARD
+  OWN_PRODUCTION
+  KIT
+  PACKAGING
+}
+
+enum SellingMode {
+  UNIT
+  WEIGHT
+  FRACTIONAL
+}
+
+enum UnitDimension {
+  COUNT
+  MASS
+  VOLUME
+  LENGTH
+  PACKAGING
+}
+
+enum ProductIdentifierKind {
+  GTIN
+  PACKAGE
+}
+
+enum PromotionStatus {
+  DRAFT
+  ACTIVE
+  CANCELLED
+}
+
+model Category {
+  companyId  String     @db.Uuid
+  id         String     @default(uuid()) @db.Uuid
+  company    Company    @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code       String     @db.VarChar(40)
+  name       String     @db.VarChar(160)
+  parentId   String?    @db.Uuid
+  parent     Category?  @relation("CategoryTree", fields: [companyId, parentId], references: [companyId, id], onDelete: Restrict)
+  children   Category[] @relation("CategoryTree")
+  disabledAt DateTime?
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+  products   Product[]  @relation("ProductCategory")
+  secondary  Product[]  @relation("ProductSubcategory")
+
+  @@id([companyId, id])
+  @@unique([companyId, code])
+  @@index([companyId, parentId])
+}
+
+model Brand {
+  companyId  String    @db.Uuid
+  id         String    @default(uuid()) @db.Uuid
+  company    Company   @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  name       String    @db.VarChar(160)
+  key        String    @db.VarChar(160)
+  disabledAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  products   Product[]
+
+  @@id([companyId, id])
+  @@unique([companyId, key])
+}
+
+model MeasureUnit {
+  companyId   String              @db.Uuid
+  id          String              @default(uuid()) @db.Uuid
+  company     Company             @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code        String              @db.VarChar(16)
+  name        String              @db.VarChar(100)
+  dimension   UnitDimension
+  disabledAt  DateTime?
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+  products    Product[]
+  conversions ProductConversion[]
+  commercial  ProductFiscal[]     @relation("FiscalCommercial")
+  taxable     ProductFiscal[]     @relation("FiscalTaxable")
+  supplierProducts SupplierProduct[]
+
+  @@id([companyId, id])
+  @@unique([companyId, code])
+}
+
+model Product {
+  companyId      String      @db.Uuid
+  id             String      @default(uuid()) @db.Uuid
+  company        Company     @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  internalCode   String      @db.VarChar(40)
+  sku            String      @db.VarChar(60)
+  name           String      @db.VarChar(160)
+  description    String?     @db.VarChar(4000)
+  posDescription String      @db.VarChar(80)
+  categoryId     String      @db.Uuid
+  category       Category    @relation("ProductCategory", fields: [companyId, categoryId], references: [companyId, id], onDelete: Restrict)
+  subcategoryId  String?     @db.Uuid
+  subcategory    Category?   @relation("ProductSubcategory", fields: [companyId, subcategoryId], references: [companyId, id], onDelete: Restrict)
+  brandId        String?     @db.Uuid
+  brand          Brand?      @relation(fields: [companyId, brandId], references: [companyId, id], onDelete: Restrict)
+  baseUnitId     String      @db.Uuid
+  baseUnit       MeasureUnit @relation(fields: [companyId, baseUnitId], references: [companyId, id], onDelete: Restrict)
+  kind           ProductKind
+  sellingMode    SellingMode
+  imageRef       String?     @db.VarChar(500)
+  supplierRef    String?     @db.VarChar(80)
+  trackStock     Boolean     @default(true)
+  trackLots      Boolean     @default(false)
+  trackExpiry    Boolean     @default(false)
+  defaultCost    Decimal?    @db.Decimal(18, 4)
+  defaultPrice   Decimal?    @db.Decimal(18, 4)
+  disabledAt     DateTime?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+  createdById    String      @db.Uuid
+  createdBy      User        @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  conversions    ProductConversion[]
+  identifiers    ProductIdentifier[]
+  branches       BranchProduct[]
+  fiscal         ProductFiscal?
+  history        ProductPriceHistory[]
+  suppliers      SupplierProduct[]
+  supplierBaseUnits SupplierProduct[] @relation("SupplierProductBaseUnit")
+
+  @@id([companyId, id])
+  @@unique([companyId, internalCode])
+  @@unique([companyId, sku])
+  @@unique([companyId, id, baseUnitId])
+  @@index([companyId, name, id])
+  @@index([companyId, disabledAt, categoryId])
+  @@index([companyId, subcategoryId])
+  @@index([companyId, brandId])
+  @@index([companyId, baseUnitId])
+}
+
+model ProductConversion {
+  companyId String      @db.Uuid
+  productId String      @db.Uuid
+  unitId    String      @db.Uuid
+  product   Product     @relation(fields: [companyId, productId], references: [companyId, id], onDelete: Restrict)
+  unit      MeasureUnit @relation(fields: [companyId, unitId], references: [companyId, id], onDelete: Restrict)
+  factor    Decimal     @db.Decimal(20, 6)
+  codes     ProductIdentifier[]
+  suppliers SupplierProduct[]
+
+  @@id([companyId, productId, unitId])
+  @@index([companyId, unitId])
+}
+
+model ProductIdentifier {
+  companyId String                @db.Uuid
+  id        String                @default(uuid()) @db.Uuid
+  productId String                @db.Uuid
+  product   Product               @relation(fields: [companyId, productId], references: [companyId, id], onDelete: Restrict)
+  kind      ProductIdentifierKind
+  code      String                @db.VarChar(60)
+  key       String                @db.VarChar(60)
+  disabledAt DateTime?
+  unitId    String?               @db.Uuid
+  conversion ProductConversion?  @relation(fields: [companyId, productId, unitId], references: [companyId, productId, unitId], onDelete: Restrict)
+
+  @@id([companyId, id])
+  @@unique([companyId, kind, key])
+  @@index([companyId, productId, unitId])
+}
+
+model BranchProduct {
+  companyId String   @db.Uuid
+  productId String   @db.Uuid
+  branchId  String   @db.Uuid
+  product   Product  @relation(fields: [companyId, productId], references: [companyId, id], onDelete: Restrict)
+  branch    Branch   @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  available Boolean  @default(true)
+  cost      Decimal? @db.Decimal(18, 4)
+  price     Decimal? @db.Decimal(18, 4)
+  minStock  Decimal? @db.Decimal(20, 6)
+  maxStock  Decimal? @db.Decimal(20, 6)
+  location  String?  @db.VarChar(160)
+  updatedAt DateTime @updatedAt
+  promotions ProductPromotion[]
+  history    ProductPriceHistory[]
+
+  @@id([companyId, productId, branchId])
+  @@index([companyId, branchId, productId])
+}
+
+model ProductPromotion {
+  companyId   String          @db.Uuid
+  id          String          @default(uuid()) @db.Uuid
+  productId   String          @db.Uuid
+  branchId    String          @db.Uuid
+  offer       BranchProduct   @relation(fields: [companyId, productId, branchId], references: [companyId, productId, branchId], onDelete: Restrict)
+  price       Decimal         @db.Decimal(18, 4)
+  startsAt    DateTime        @db.Timestamptz(3)
+  endsAt      DateTime        @db.Timestamptz(3)
+  status      PromotionStatus @default(DRAFT)
+  createdAt   DateTime        @default(now()) @db.Timestamptz(3)
+  createdById String          @db.Uuid
+  createdBy   User            @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@id([companyId, id])
+  @@index([companyId, productId, branchId, status, startsAt, endsAt])
+}
+
+model ProductPriceHistory {
+  id        String         @id @default(uuid()) @db.Uuid
+  companyId String         @db.Uuid
+  productId String         @db.Uuid
+  branchId  String?        @db.Uuid
+  product   Product        @relation(fields: [companyId, productId], references: [companyId, id], onDelete: Restrict)
+  offer     BranchProduct? @relation(fields: [companyId, productId, branchId], references: [companyId, productId, branchId], onDelete: Restrict)
+  actorId   String         @db.Uuid
+  actor     User           @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  kind      String         @db.VarChar(48)
+  before    Json
+  after     Json
+  reason    String?        @db.VarChar(300)
+  createdAt DateTime       @default(now()) @db.Timestamptz(3)
+
+  @@index([companyId, productId, branchId, createdAt, id])
+}
+
+model ProductFiscal {
+  companyId        String       @db.Uuid
+  productId        String       @db.Uuid
+  product          Product      @relation(fields: [companyId, productId], references: [companyId, id], onDelete: Restrict)
+  ncm              String?      @db.VarChar(8)
+  cest             String?      @db.VarChar(7)
+  origin           String?      @db.Char(1)
+  gtin             String?      @db.VarChar(14)
+  cst              String?      @db.Char(2)
+  csosn            String?      @db.Char(3)
+  taxProfile       String?      @db.VarChar(80)
+  commercialUnitId String?      @db.Uuid
+  commercialUnit   MeasureUnit? @relation("FiscalCommercial", fields: [companyId, commercialUnitId], references: [companyId, id], onDelete: Restrict)
+  taxableUnitId    String?      @db.Uuid
+  taxableUnit      MeasureUnit? @relation("FiscalTaxable", fields: [companyId, taxableUnitId], references: [companyId, id], onDelete: Restrict)
+  updatedAt        DateTime     @updatedAt
+
+  @@id([companyId, productId])
+}
+
+model ProductImport {
+  companyId   String   @db.Uuid
+  id          String   @default(uuid()) @db.Uuid
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  actorId     String   @db.Uuid
+  actor       User     @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  fingerprint String   @db.Char(64)
+  rows        Json?
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt   DateTime @db.Timestamptz(3)
+  confirmedAt DateTime? @db.Timestamptz(3)
+  imported    Int?
+
+  @@id([companyId, id])
+  @@unique([companyId, fingerprint])
+}
+
+enum SupplierPersonType {
+  INDIVIDUAL
+  COMPANY
+}
+
+enum SupplierWeekday {
+  MON
+  TUE
+  WED
+  THU
+  FRI
+  SAT
+  SUN
+}
+
+enum SupplierHistoryKind {
+  REGISTRATION
+  CONTACT
+  PRODUCT
+  COST
+  COMMERCIAL
+}
+
+model Supplier {
+  companyId        String             @db.Uuid
+  id               String             @default(uuid()) @db.Uuid
+  company          Company            @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code             String             @db.VarChar(40)
+  personType       SupplierPersonType
+  legalName        String             @db.VarChar(160)
+  tradeName        String?            @db.VarChar(160)
+  document         String             @db.VarChar(14)
+  stateRegistration String?          @db.VarChar(20)
+  phone            String?            @db.VarChar(16)
+  whatsapp         String?            @db.VarChar(16)
+  email            String?            @db.VarChar(254)
+  address          String?            @db.VarChar(200)
+  postalCode       String?            @db.VarChar(8)
+  addressNumber    String?            @db.VarChar(20)
+  addressExtra     String?            @db.VarChar(100)
+  district         String?            @db.VarChar(100)
+  city             String?            @db.VarChar(100)
+  state            String?            @db.Char(2)
+  notes            String?            @db.VarChar(1000)
+  disabledAt       DateTime?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+  createdById      String             @db.Uuid
+  createdBy        User               @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  contacts         SupplierContact[]
+  products         SupplierProduct[]
+  commercial       SupplierCommercial?
+  branches         SupplierBranch[]
+  history          SupplierHistory[]
+
+  @@id([companyId, id])
+  @@unique([companyId, code])
+  @@unique([companyId, document])
+  @@index([companyId, disabledAt, legalName, id])
+}
+
+model SupplierContact {
+  companyId  String   @db.Uuid
+  supplierId String   @db.Uuid
+  id         String   @default(uuid()) @db.Uuid
+  supplier   Supplier @relation(fields: [companyId, supplierId], references: [companyId, id], onDelete: Restrict)
+  name       String   @db.VarChar(160)
+  position   String?  @db.VarChar(100)
+  phone      String?  @db.VarChar(16)
+  whatsapp   String?  @db.VarChar(16)
+  email      String?  @db.VarChar(254)
+  notes      String?  @db.VarChar(1000)
+  primary    Boolean  @default(false)
+  disabledAt DateTime?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@id([companyId, supplierId, id])
+  @@index([companyId, supplierId, disabledAt, name])
+}
+
+model SupplierCommercial {
+  companyId      String            @db.Uuid
+  supplierId     String            @db.Uuid
+  supplier       Supplier          @relation(fields: [companyId, supplierId], references: [companyId, id], onDelete: Restrict)
+  leadDays       Int?
+  minimumOrder   Decimal?          @db.Decimal(18, 4)
+  paymentDays    Int?
+  paymentTerms   String?           @db.VarChar(300)
+  deliveryDays   SupplierWeekday[] @default([])
+  commercialNotes String?         @db.VarChar(1000)
+  updatedAt      DateTime          @updatedAt
+
+  @@id([companyId, supplierId])
+}
+
+model SupplierBranch {
+  companyId      String            @db.Uuid
+  supplierId     String            @db.Uuid
+  branchId       String            @db.Uuid
+  supplier       Supplier          @relation(fields: [companyId, supplierId], references: [companyId, id], onDelete: Restrict)
+  branch         Branch            @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  canPurchase    Boolean           @default(false)
+  leadDays       Int?
+  minimumOrder   Decimal?          @db.Decimal(18, 4)
+  paymentDays    Int?
+  paymentTerms   String?           @db.VarChar(300)
+  deliveryDays   SupplierWeekday[] @default([])
+  inheritDeliveryDays Boolean      @default(true)
+  commercialNotes String?         @db.VarChar(1000)
+  updatedAt      DateTime          @updatedAt
+
+  @@id([companyId, supplierId, branchId])
+  @@index([companyId, branchId])
+}
+
+model SupplierProduct {
+  companyId        String              @db.Uuid
+  supplierId       String              @db.Uuid
+  productId        String              @db.Uuid
+  supplier         Supplier            @relation(fields: [companyId, supplierId], references: [companyId, id], onDelete: Restrict)
+  product          Product             @relation(fields: [companyId, productId], references: [companyId, id], onDelete: Restrict)
+  supplierCode     String?             @db.VarChar(80)
+  unitId           String              @db.Uuid
+  unit             MeasureUnit         @relation(fields: [companyId, unitId], references: [companyId, id], onDelete: Restrict)
+  baseUnitRefId    String?             @db.Uuid
+  baseUnitProduct  Product?            @relation("SupplierProductBaseUnit", fields: [companyId, productId, baseUnitRefId], references: [companyId, id, baseUnitId], onDelete: Restrict, onUpdate: Restrict)
+  conversionUnitId String?             @db.Uuid
+  conversion       ProductConversion? @relation(fields: [companyId, productId, conversionUnitId], references: [companyId, productId, unitId], onDelete: Restrict)
+  referenceCost    Decimal?            @db.Decimal(18, 4)
+  minimumQuantity  Decimal?            @db.Decimal(20, 6)
+  leadDays         Int?
+  preferred        Boolean             @default(false)
+  disabledAt       DateTime?
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+  history          SupplierHistory[]
+
+  @@id([companyId, supplierId, productId])
+  @@unique([companyId, supplierId, supplierCode])
+  @@index([companyId, productId, disabledAt])
+  @@index([companyId, unitId])
+}
+
+model SupplierHistory {
+  id          String              @id @default(uuid()) @db.Uuid
+  companyId   String              @db.Uuid
+  supplierId  String              @db.Uuid
+  supplier    Supplier            @relation(fields: [companyId, supplierId], references: [companyId, id], onDelete: Restrict)
+  branchId    String?             @db.Uuid
+  branch      Branch?             @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  productId   String?             @db.Uuid
+  productLink SupplierProduct?    @relation(fields: [companyId, supplierId, productId], references: [companyId, supplierId, productId], onDelete: Restrict)
+  actorId     String              @db.Uuid
+  actor       User                @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  kind        SupplierHistoryKind
+  action      String              @db.VarChar(80)
+  changes     Json
+  createdAt   DateTime            @default(now()) @db.Timestamptz(3)
+
+  @@index([companyId, supplierId, branchId, createdAt, id])
+  @@index([companyId, supplierId, productId])
 }
 
 model Session {

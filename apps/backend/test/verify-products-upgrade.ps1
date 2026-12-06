@@ -1,0 +1,160 @@
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
+Push-Location $root
+$container = 'erp-stage05-upgrade-' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+$previousUrl = $env:DATABASE_URL
+$previousPassword = $env:POSTGRES_PASSWORD
+$started = $false
+
+function Assert-Exit([string]$message) {
+  if ($LASTEXITCODE -ne 0) { throw $message }
+}
+
+try {
+  $env:POSTGRES_PASSWORD = node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))"
+  Assert-Exit 'Não foi possível gerar credencial descartável.'
+  docker run --rm -d --name $container --tmpfs /var/lib/postgresql/data -p 127.0.0.1::5432 -e POSTGRES_PASSWORD postgres:17.12-bookworm | Out-Null
+  Assert-Exit 'Não foi possível iniciar o contêiner descartável.'
+  $started = $true
+  $ready = $false
+  for ($i = 0; $i -lt 35; $i++) {
+    docker exec $container pg_isready -h 127.0.0.1 -U postgres -q
+    if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+    Start-Sleep -Seconds 1
+  }
+  if (-not $ready) { throw 'PostgreSQL descartável indisponível.' }
+
+  docker exec $container createdb -U postgres erp_stage05_upgrade
+  Assert-Exit 'Não foi possível criar o banco de teste.'
+  $port = docker port $container 5432/tcp
+  Assert-Exit 'Porta do PostgreSQL indisponível.'
+  if ($port -notmatch '^127\.0\.0\.1:(\d+)$') { throw 'Publicação fora do loopback.' }
+  $env:DATABASE_URL = "postgresql://postgres:$($env:POSTGRES_PASSWORD)@$port/erp_stage05_upgrade"
+
+  $legacy = Join-Path $env:TEMP ($container + '-migrations')
+  [IO.Directory]::CreateDirectory($legacy) | Out-Null
+  $migrationRoot = Join-Path $root 'apps/backend/prisma/migrations'
+  foreach ($name in @('20261206000000_initial_baseline', '20261206000100_authentication', '20261206000200_multi_company_rbac')) {
+    Copy-Item -LiteralPath (Join-Path $migrationRoot $name) -Destination $legacy -Recurse
+  }
+  Copy-Item -LiteralPath (Join-Path $migrationRoot 'migration_lock.toml') -Destination $legacy
+  $schema = (Join-Path $root 'apps/backend/prisma/schema.prisma') | ConvertTo-Json -Compress
+  $migrations = $legacy | ConvertTo-Json -Compress
+  $config = Join-Path $legacy 'legacy.config.mjs'
+  [IO.File]::WriteAllText($config, "export default { schema: $schema, migrations: { path: $migrations }, datasource: { url: process.env.DATABASE_URL } };")
+  corepack yarn workspace @erp-system/backend exec prisma migrate deploy --config $config
+  Assert-Exit 'Falha ao aplicar as três migrações antigas.'
+
+  @'
+BEGIN;
+INSERT INTO "User" ("id","email","passwordHash") VALUES
+  ('00000000-0000-4000-8000-000000000001','fixture@example.test','fixture-sem-senha');
+INSERT INTO "Session" ("id","userId","refreshHash","expiresAt") VALUES
+  ('00000000-0000-4000-8000-000000000002','00000000-0000-4000-8000-000000000001',repeat('0',64),CURRENT_TIMESTAMP + interval '1 day');
+INSERT INTO "Company" ("id","legalName","tradeName","document","updatedAt") VALUES
+  ('00000000-0000-4000-8000-000000000003','Fixture Ltda','Fixture','FIXTURE0500',CURRENT_TIMESTAMP);
+INSERT INTO "Branch" ("companyId","id","code","name","address","headquarters","updatedAt") VALUES
+  ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000004','MATRIZ','Matriz','Rua Teste 1',true,CURRENT_TIMESTAMP);
+INSERT INTO "Membership" ("companyId","id","userId","name","updatedAt") VALUES
+  ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000005',
+   '00000000-0000-4000-8000-000000000001','Titular',CURRENT_TIMESTAMP);
+INSERT INTO "Role" ("companyId","id","name","kind") VALUES
+  ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000006','Personalizado','CUSTOM');
+INSERT INTO "RolePermission" ("companyId","roleId","permissionKey") VALUES
+  ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000006','products.read');
+INSERT INTO "MemberRole" ("companyId","membershipId","roleId") VALUES
+  ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000005','00000000-0000-4000-8000-000000000006');
+INSERT INTO "MemberBranch" ("companyId","membershipId","branchId") VALUES
+  ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000005','00000000-0000-4000-8000-000000000004');
+COMMIT;
+'@ | docker exec -i $container psql -X -q -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao preparar registros sintéticos da Etapa 04.'
+
+  $snapshot = @'
+SELECT jsonb_build_array(
+  (SELECT to_jsonb(u) FROM "User" u),
+  (SELECT to_jsonb(s) FROM "Session" s),
+  (SELECT to_jsonb(c) - 'timeZone' FROM "Company" c),
+  (SELECT to_jsonb(b) FROM "Branch" b),
+  (SELECT to_jsonb(m) FROM "Membership" m),
+  (SELECT to_jsonb(r) FROM "Role" r),
+  (SELECT jsonb_agg(to_jsonb(p) ORDER BY "permissionKey") FROM "RolePermission" p),
+  (SELECT to_jsonb(r) FROM "MemberRole" r),
+  (SELECT to_jsonb(b) FROM "MemberBranch" b)
+);
+'@
+  $before = $snapshot | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar os registros anteriores.'
+  Copy-Item -LiteralPath (Join-Path $migrationRoot '20261206000300_product_catalog') -Destination $legacy -Recurse
+  corepack yarn workspace @erp-system/backend exec prisma migrate deploy --config $config
+  Assert-Exit 'Falha ao aplicar a Etapa 05 no banco descartável.'
+  $after = $snapshot | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar os registros após o upgrade.'
+  if ($before -cne $after) { throw 'O upgrade alterou dados ou concessões existentes.' }
+
+  $counts = 'SELECT (SELECT count(*) FROM "Permission"), (SELECT count(*) FROM "MeasureUnit"), (SELECT "timeZone" FROM "Company");' |
+    docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir o catálogo e as unidades.'
+  if ($counts -ne '61|10|America/Sao_Paulo') { throw 'Catálogo, unidades ou fuso padrão divergentes.' }
+
+  @'
+BEGIN;
+INSERT INTO "Category" ("companyId","id","code","name","updatedAt") VALUES
+  ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000007','FIXTURE','Categoria sintética',CURRENT_TIMESTAMP);
+INSERT INTO "Product" ("companyId","id","internalCode","sku","name","posDescription","categoryId","baseUnitId",
+  "kind","sellingMode","defaultCost","defaultPrice","updatedAt","createdById")
+SELECT "companyId",'00000000-0000-4000-8000-000000000008','0001','FIX-001','Produto sintético','FIX-001',
+  '00000000-0000-4000-8000-000000000007',"id",'STANDARD','UNIT',8.2500,14.9900,CURRENT_TIMESTAMP,
+  '00000000-0000-4000-8000-000000000001'
+FROM "MeasureUnit" WHERE "companyId"='00000000-0000-4000-8000-000000000003' AND "code"='UN';
+INSERT INTO "BranchProduct" ("companyId","productId","branchId","cost","price","updatedAt") VALUES
+  ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000008',
+   '00000000-0000-4000-8000-000000000004',8.5000,13.9900,CURRENT_TIMESTAMP);
+INSERT INTO "ProductPromotion" ("companyId","id","productId","branchId","price","startsAt","endsAt","status","createdById") VALUES
+  ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000009','00000000-0000-4000-8000-000000000008',
+   '00000000-0000-4000-8000-000000000004',12.9900,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP + interval '1 day','ACTIVE',
+   '00000000-0000-4000-8000-000000000001');
+INSERT INTO "ProductPriceHistory" ("id","companyId","productId","branchId","actorId","kind","before","after") VALUES
+  ('00000000-0000-4000-8000-000000000010','00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000008',
+   '00000000-0000-4000-8000-000000000004','00000000-0000-4000-8000-000000000001','price','{"value":null}','{"value":"13.9900"}');
+INSERT INTO "AuditEvent" ("id","actorId","companyId","branchId","action","entity","entityId","changes") VALUES
+  ('00000000-0000-4000-8000-000000000011','00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000003',
+   '00000000-0000-4000-8000-000000000004','product.commercial.price','Product','00000000-0000-4000-8000-000000000008','{"kind":"price"}');
+COMMIT;
+'@ | docker exec -i $container psql -X -q -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao preparar o catálogo sintético anterior a fornecedores.'
+
+  $catalog = @'
+SELECT jsonb_build_array(
+  (SELECT to_jsonb(c) FROM "Category" c),
+  (SELECT to_jsonb(p) FROM "Product" p),
+  (SELECT to_jsonb(b) FROM "BranchProduct" b),
+  (SELECT to_jsonb(p) FROM "ProductPromotion" p),
+  (SELECT to_jsonb(p) FROM "ProductPriceHistory" p),
+  (SELECT to_jsonb(a) FROM "AuditEvent" a),
+  (SELECT jsonb_agg(key ORDER BY key) FROM "Permission" WHERE key NOT LIKE 'suppliers.%')
+);
+'@
+  $catalogBefore = $catalog | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar o catálogo anterior.'
+  corepack yarn workspace @erp-system/backend db:migrate:deploy
+  Assert-Exit 'Falha ao aplicar a migração aditiva de fornecedores.'
+  $catalogAfter = $catalog | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar o catálogo após fornecedores.'
+  if ($catalogBefore -cne $catalogAfter) { throw 'O complemento alterou dados do catálogo ou as permissões anteriores.' }
+  $finalRecords = $snapshot | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir as concessões após fornecedores.'
+  if ($before -cne $finalRecords) { throw 'O complemento alterou dados ou concessões existentes.' }
+  $count = 'SELECT count(*) FROM "Permission";' | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao contar as permissões finais.'
+  if ($count -ne '73') { throw 'Catálogo de permissões final divergente.' }
+
+  corepack yarn workspace @erp-system/backend exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
+  Assert-Exit 'Schema Prisma divergente após o upgrade.'
+  Write-Output 'Upgrade validado: identidade, sessão, empresa, filial, vínculo, perfil personalizado, catálogo, preços, promoção, histórico e auditoria preservados.'
+} finally {
+  if ($started) { docker stop $container | Out-Null }
+  $env:DATABASE_URL = $previousUrl
+  $env:POSTGRES_PASSWORD = $previousPassword
+  Pop-Location
+}

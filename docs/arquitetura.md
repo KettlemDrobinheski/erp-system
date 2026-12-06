@@ -2,6 +2,8 @@
 
 A API central será um monólito modular. Um único processo NestJS atende o ERP web e o PDV desktop. Cada módulo tem uma responsabilidade de negócio e expõe aos demais módulos apenas os serviços necessários. Essa organização permite desenvolver e testar cada domínio enquanto a API continua simples de executar.
 
+O produto terá duas modalidades futuras, ERP Desktop instalado no Windows e ERP Cloud Multi-Tenant SaaS. As duas compartilharão a base de código e as regras de negócio sempre que possível. [Decisão de implantação](implantacao.md)
+
 ## Módulos planejados
 
 | Módulo | Responsabilidade |
@@ -32,7 +34,7 @@ O `OrganizationModule` reúne os componentes das áreas Companies, Users, Employ
 
 ### Decisão da Etapa 04 — Multi-Tenant SaaS
 
-Uma aplicação compartilhada e atualizada centralmente atende várias empresas. Cada empresa tem ambiente administrativo, configurações, funcionários, filiais e papéis próprios. Uma pessoa pode administrar mais de uma empresa quando cada vínculo a autorizar explicitamente. A administração da plataforma pertence a um domínio separado.
+Na modalidade Cloud, uma aplicação compartilhada e atualizada centralmente atende várias empresas. Cada empresa tem ambiente administrativo, configurações, funcionários, filiais e papéis próprios. Uma pessoa pode administrar mais de uma empresa quando cada vínculo a autorizar explicitamente. A administração da plataforma pertence a um domínio separado.
 
 Cada empresa será um tenant. O contexto da empresa deverá ser estabelecido pelo servidor a partir da identidade autenticada e do vínculo autorizado. Um identificador enviado pelo cliente poderá indicar a empresa desejada, desde que o servidor valide o acesso a ela.
 
@@ -41,6 +43,10 @@ Cada empresa será um tenant. O contexto da empresa deverá ser estabelecido pel
 O plano usa um banco e um schema compartilhados. Nos módulos futuros, os registros de domínio pertencentes a uma empresa carregarão `companyId` obrigatório. Consultas, escritas, relatórios e tarefas em segundo plano deverão filtrar ou atribuir o campo a partir do contexto autorizado. Unicidade de negócio por empresa e chaves estrangeiras compostas que incluam `companyId` deverão proteger a integridade, inclusive quando alguém conhecer o identificador de outro registro.
 
 Produtos, estoque, vendas, clientes, fornecedores, financeiro e PDV deverão exigir contexto autorizado também em consultas por ID, agregações, exportações e tarefas assíncronas. Os testes de cada módulo deverão usar duas empresas e cobrir leituras, escritas e referências cruzadas. Health pertence à infraestrutura, sem contexto empresarial.
+
+Na Etapa 05, `ProductsModule` entrega Products e Categories, com marcas, unidades, identificação, preços e importação. O cadastro e as referências são da empresa. A oferta comercial e a promoção usam a chave composta por empresa, produto e filial. Os guardas autorizam o contexto, e as mutações reutilizam a transação e o bloqueio da empresa da Etapa 04. Consultas de custo, preço, margem e histórico usam projeções de acordo com a permissão. [Guia do catálogo](produtos.md)
+
+A Etapa 05 também entrega Suppliers em `SuppliersModule`. O cadastro e os contatos pertencem à empresa. As condições locais usam uma chave composta por empresa, fornecedor e filial. `SupplierProduct` aponta para o produto existente e reutiliza a unidade base ou a conversão, mantendo o custo de referência separado do custo efetivo da filial. As modalidades Desktop e Cloud usam as mesmas regras de autorização. [Guia de fornecedores](fornecedores.md)
 
 ### Avaliação de Row-Level Security
 

@@ -2,6 +2,8 @@
 
 Fundação da API central para gestão de pequenos comércios. O [planejamento da arquitetura](docs/arquitetura.md) descreve os módulos futuros e o isolamento por empresa.
 
+O [planejamento de implantação](docs/implantacao.md) descreve as modalidades futuras ERP Desktop On-Premise e ERP Cloud Multi-Tenant SaaS.
+
 ## Estrutura
 
 ```text
@@ -12,6 +14,8 @@ apps/
       config/     # Leitura e validação das variáveis de ambiente
       auth/       # Autenticação e gestão de sessões
       organization/ # Empresas, filiais, vínculos, papéis e provisionamento
+      products/   # Catálogo, preços por filial e importação
+      suppliers/  # Fornecedores, representantes e condições de fornecimento
       health/     # Módulo de health check
       prisma/     # Integração do Prisma Client ao NestJS
     test/         # Testes HTTP e de configuração com Vitest
@@ -98,3 +102,7 @@ Os dois primeiros comandos consultam a API em execução. O lint verifica o cód
 ## Etapa 04
 
 Consulte [gestão multiempresa](docs/multiempresa.md) para a modelagem, as rotas e os testes, [permissões](docs/permissoes.md) para a matriz e a delegação, e [provisionamento](docs/provisionamento.md) para a primeira empresa e a administração de plataforma. As alterações sensíveis são registradas na [trilha de auditoria](docs/auditoria.md). O [planejamento do PDV](docs/pdv-fechamento.md) descreve os requisitos futuros de fechamento, conferência e relatórios.
+
+## Etapa 05 — Produtos, Categorias e Fornecedores
+
+O [guia de produtos](docs/produtos.md) cobre classificação, categorias, marcas, unidades, preços, promoções e preparação fiscal. O [guia de importação](docs/importacao-produtos.md) detalha o modelo CSV e XLSX, a validação em duas fases e o teste de upgrade. O [guia de fornecedores](docs/fornecedores.md) descreve o cadastro, contatos, condições por filial e a comparação de fornecimento. Aplique a migração de fornecedores ao banco local somente após aprovação.
