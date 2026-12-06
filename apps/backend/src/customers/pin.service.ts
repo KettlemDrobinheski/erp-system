@@ -1,6 +1,8 @@
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { verify } from 'argon2';
-import { createHmac, randomBytes } from 'node:crypto';
+import { measurePos } from '../pos/timings';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+import type { PermissionKey } from '../organization/permissions';
 import { hashPassword } from '../auth/password';
 import type { Customer, CustomerAuthorizedBuyer, CustomerBuyerPin, CustomerPin } from '../generated/prisma/client';
 import type { PinSetDto, PinVerifyDto, PrivacyDto } from './dto';
@@ -85,21 +87,37 @@ export class CustomerPinService {
   }
 
   async verify(ctx: CustomerContext, id: string, buyerId: string | undefined, input: PinVerifyDto) {
+    return this.verifyForOperation(ctx, id, buyerId, input.pin, 'IDENTITY_CHECK', 'customers.pin.verify');
+  }
+
+  async verifyForOperation(ctx: CustomerContext, id: string, buyerId: string | undefined, pin: string,
+    purpose: 'IDENTITY_CHECK' | 'POS_CREDIT', permission: PermissionKey,
+    confirm?: (tx: CustomerTx, current: CustomerContext, digest: string) => Promise<void>) {
     const secret = pepper();
     const subject = { companyId: ctx.tenant.companyId, customerId: id, buyerId };
-    const attempt = await this.scope.write(ctx, 'customers.pin.verify', (tx, current) => this.reserve(tx, current, subject));
+    const attempt = await this.scope.write(ctx, permission, (tx, current) => this.reserve(tx, current, subject));
     if (!attempt.admitted) return { verified: false };
     const credentialHash = attempt.credential?.hash ?? await (dummyHash ??= hashPassword(randomBytes(24).toString('hex')));
-    const matches = await this.verifier.verify(credentialHash, inputOf(input.pin, !attempt.credential || attempt.credential.peppered ? secret : undefined));
+    const matches = await measurePos('crediario.argon2.verify', () =>
+      this.verifier.verify(credentialHash, inputOf(pin, !attempt.credential || attempt.credential.peppered ? secret : undefined)));
     if (!attempt.credential) return { verified: false };
-    return this.scope.write(ctx, 'customers.pin.verify', async (tx, current) => {
+    return this.scope.write(ctx, permission, async (tx, current) => {
       const stored = await this.credential(tx, subject);
       if (!stored || stored.hash !== attempt.credential?.hash) return { verified: false };
       const verified = matches && await this.eligible(tx, subject);
-      if (verified) await this.changeFailures(tx, subject, 0, null);
-      await customerAudit(tx, current, 'CustomerCredit', id, 'pin.checked', { buyerId: buyerId ?? null, purpose: input.purpose, verified });
+      if (verified) {
+        await confirm?.(tx, current, createHash('sha256').update(stored.hash).digest('hex'));
+        await this.changeFailures(tx, subject, 0, null);
+      }
+      await customerAudit(tx, current, 'CustomerCredit', id, 'pin.checked', { buyerId: buyerId ?? null, purpose, verified });
       return { verified };
     });
+  }
+
+  async digest(tx: CustomerTx, subject: Subject) {
+    const credential = await this.credential(tx, subject);
+    if (!credential || credential.peppered && !pepper()) return null;
+    return createHash('sha256').update(credential.hash).digest('hex');
   }
 
   private async reserve(tx: CustomerTx, ctx: CustomerContext, subject: Subject): Promise<Snapshot> {

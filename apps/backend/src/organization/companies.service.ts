@@ -51,6 +51,9 @@ export class CompaniesService {
 
   disableCompany(context: TenantContext) {
     return this.authorization.write(context, 'companies.deactivate', async (tx, { companyId, actor }) => {
+      if (await tx.posSession.findFirst({ where: { companyId, state: { not: 'CLOSED' } }, select: { id: true } })) {
+        throw new ConflictException('Há sessões de caixa abertas.');
+      }
       await tx.company.update({ where: { id: companyId }, data: { disabledAt: new Date() } });
       await audit(tx, {
         actorId: actor.user.id, companyId, action: 'company.deactivated', entity: 'Company', entityId: companyId,
@@ -123,6 +126,9 @@ export class CompaniesService {
       const count = await tx.stockCount.findFirst({
         where: { companyId, branchId: id, state: { notIn: ['COMPLETED', 'CANCELLED'] } }, select: { id: true },
       });
+      if (await tx.posSession.findFirst({ where: { companyId, branchId: id, state: { not: 'CLOSED' } }, select: { id: true } })) {
+        throw new ConflictException('Há sessões de caixa abertas na filial.');
+      }
       if (balance || transfer || adjustment || count) throw new ConflictException('A filial possui saldo ou operações de estoque pendentes.');
       await tx.branch.update({ where: { companyId_id: { companyId, id } }, data: { disabledAt: new Date() } });
       await audit(tx, {

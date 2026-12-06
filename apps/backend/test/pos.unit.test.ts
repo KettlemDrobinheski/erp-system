@@ -1,0 +1,82 @@
+import { expect, it, vi } from 'vitest';
+import type { ArgumentsHost, HttpServer } from '@nestjs/common';
+import { PosScope, type PosContext } from '../src/pos/context';
+import { PosHttpErrors, PosOverloadedException } from '../src/pos/http-errors';
+import type { AuthorizationService } from '../src/organization/authorization';
+import type { PrismaService } from '../src/prisma/prisma.service';
+import { dueDate } from '../src/pos/credit.service';
+import { distribute } from '../src/pos/sales.service';
+import { Decimal } from '../src/products/values';
+
+it('distribui centavos com desempate estável e conserva o total', () => {
+  const shares = distribute(new Decimal('2.00'), [new Decimal(1), new Decimal(1), new Decimal(1)]);
+  expect(shares.map((value) => value.toFixed(2))).toEqual(['0.67', '0.67', '0.66']);
+  expect(shares.reduce((total, share) => total.plus(share), new Decimal(0)).toFixed(2)).toBe('2.00');
+});
+
+it('preserva o prazo mínimo e respeita o último dia de meses curtos', () => {
+  expect(dueDate('2028-02-01', 15, 31).toISOString()).toBe('2028-02-29T00:00:00.000Z');
+  expect(dueDate('2027-02-25', 10, 5).toISOString()).toBe('2027-04-05T00:00:00.000Z');
+  expect(dueDate('2027-12-30', 2).toISOString()).toBe('2028-01-01T00:00:00.000Z');
+});
+
+it('limita a espera antes da transação, libera empresas independentes e não executa pedidos expirados', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const writer = vi.fn().mockReturnValueOnce(blocked).mockResolvedValue(undefined);
+  const scope = new PosScope({} as PrismaService, { write: writer } as unknown as AuthorizationService);
+  const request = (companyId: string, key: string) => scope.write(
+    { tenant: { companyId }, branchId: 'branch' } as PosContext, 'sales.create', key, 'test', {}, async () => ({}),
+  );
+  try {
+    const first = request('first', 'blocking-write');
+    const expired = expect(request('first', 'waiting-write')).rejects.toMatchObject({ status: 503 });
+    await request('second', 'independent-write');
+    expect(writer).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expired;
+    release();
+    await first;
+    await request('first', 'waiting-write');
+    expect(writer).toHaveBeenCalledTimes(3);
+    await scope.beforeApplicationShutdown();
+    await expect(request('second', 'shutdown-write')).rejects.toMatchObject({ status: 503 });
+  } finally {
+    release();
+    vi.useRealTimers();
+  }
+});
+
+it('informa sobrecarga temporária por código estável e Retry-After', () => {
+  const response = {};
+  const setHeader = vi.fn();
+  const reply = vi.fn();
+  const filter = new PosHttpErrors({ setHeader, reply, isHeadersSent: () => false } as unknown as HttpServer);
+  const host = { switchToHttp: () => ({ getRequest: () => ({ path: '/api/v1/pos/payments' }), getResponse: () => response }),
+    getArgByIndex: () => response } as unknown as ArgumentsHost;
+  filter.catch(new PosOverloadedException(), host);
+  expect(setHeader).toHaveBeenCalledWith(response, 'Retry-After', '1');
+  expect(reply).toHaveBeenCalledWith(response, expect.objectContaining({ statusCode: 503, code: 'POS_OVERLOADED', retryAfterSeconds: 1 }), 503);
+});
+
+it('limita as quatro filas locais de pagamento com o mesmo orçamento empresarial', async () => {
+  let release!: () => void;
+  const running = new Promise<void>((resolve) => { release = resolve; });
+  const writer = vi.fn(() => running);
+  const scope = new PosScope({} as PrismaService, { write: writer } as unknown as AuthorizationService);
+  const ctx = { tenant: { companyId: 'test-company' }, branchId: 'test-branch' } as PosContext;
+  const accepted = Array.from({ length: 64 }, (_, i) =>
+    scope.recordPayment(ctx, (i % 4) + '0000000-0000-4000-8000-000000000000', 'payment-test-' + i, {}, async () => ({})));
+  try {
+    expect(writer).not.toHaveBeenCalled();
+    await expect(scope.write(ctx, 'sales.create', 'legacy-write', 'test', {}, async () => ({})))
+      .rejects.toMatchObject({ status: 503 });
+    expect(writer).toHaveBeenCalledTimes(4);
+  } finally {
+    release();
+    await Promise.all(accepted);
+  }
+  await scope.write(ctx, 'sales.create', 'legacy-after', 'test', {}, async () => ({}));
+  expect(writer).toHaveBeenCalledTimes(65);
+});

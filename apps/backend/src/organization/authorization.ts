@@ -9,6 +9,7 @@ import type { AuthPrincipal } from '../auth/auth.service';
 import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ownerOnlyPermissions, permissions, type PermissionKey } from './permissions';
+import { measurePos, recordPosTiming } from '../pos/timings';
 
 export interface TenantContext {
   actor: AuthPrincipal;
@@ -61,14 +62,21 @@ export class AuthorizationService {
     requested: TenantContext, permission: PermissionKey,
     operation: (tx: Prisma.TransactionClient, current: TenantContext) => Promise<T>,
     branchId?: string,
+    companyLock: 'exclusive' | 'shared' = 'exclusive',
   ) {
-    return this.prisma.database.$transaction(async (tx) => {
+    const requestedAt = performance.now();
+    return measurePos('db.transaction', () => this.prisma.database.$transaction(async (tx) => {
+      recordPosTiming('db.transaction.entry', performance.now() - requestedAt);
       // Todos os escritores empresariais usam a mesma linha antes de ler permissões e alterar vínculos.
-      await tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${requested.companyId}::uuid FOR UPDATE`;
-      await this.checkSession(tx, requested.actor);
-      const context = await this.authorize(requested.actor, requested.companyId, permission, branchId, tx);
+      await measurePos('db.company-lock.statement', () => companyLock === 'shared'
+        ? tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${requested.companyId}::uuid FOR SHARE`
+        : tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${requested.companyId}::uuid FOR UPDATE`);
+      const context = await measurePos('db.session-permissions', async () => {
+        await this.checkSession(tx, requested.actor);
+        return this.authorize(requested.actor, requested.companyId, permission, branchId, tx);
+      });
       return operation(tx, context);
-    }, { isolationLevel: 'ReadCommitted' });
+    }, { isolationLevel: 'ReadCommitted' }));
   }
 
   async checkSession(db: Prisma.TransactionClient, actor: AuthPrincipal) {

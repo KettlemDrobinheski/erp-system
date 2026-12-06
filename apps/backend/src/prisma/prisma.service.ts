@@ -2,6 +2,8 @@ import { Injectable, ServiceUnavailableException, type OnApplicationShutdown } f
 import { PrismaPg } from '@prisma/adapter-pg';
 import { loadDatabaseUrl } from '../config/environment';
 import { PrismaClient } from '../generated/prisma/client';
+import { posTimingsEnabled, recordPosTiming } from '../pos/timings';
+import { TimedPrismaPg } from './timed-pg';
 
 @Injectable()
 export class PrismaService implements OnApplicationShutdown {
@@ -10,13 +12,17 @@ export class PrismaService implements OnApplicationShutdown {
   constructor() {
     const connectionString = loadDatabaseUrl();
     if (connectionString) {
-      this.client = new PrismaClient({
-        adapter: new PrismaPg({
+      const Adapter = posTimingsEnabled() ? TimedPrismaPg : PrismaPg;
+      const client = new PrismaClient({
+        log: posTimingsEnabled() ? [{ emit: 'event', level: 'query' }] : [],
+        adapter: new Adapter({
           connectionString,
           connectionTimeoutMillis: 2_000,
           query_timeout: 2_000,
         }),
       });
+      if (posTimingsEnabled()) client.$on('query', ({ duration }) => recordPosTiming('db.query', duration));
+      this.client = client;
     }
   }
 

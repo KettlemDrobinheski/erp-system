@@ -216,7 +216,7 @@ export class InventoryLedger {
     });
   }
 
-  async requireObservable(op: Operation, branch: string, position: { productId: string; locationId?: string; lotId?: string | null }) {
+  async requireObservable(op: Pick<Operation, 'tx' | 'ctx'>, branch: string, position: { productId: string; locationId?: string; lotId?: string | null }) {
     const blind = await activeBlindCounts(op.tx, op.ctx, branch);
     if (!blind.length) return;
     if (await op.tx.stockCountLine.findFirst({ where: {

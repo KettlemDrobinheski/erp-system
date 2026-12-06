@@ -14,5 +14,6 @@ import { CustomersController, CustomerCreditController, CustomerImportController
   imports: [AuthModule, OrganizationModule, PrismaModule],
   controllers: [CustomerCreditController, CustomersController, CustomerImportController],
   providers: [CustomerScope, CustomersService, CustomerCreditService, CustomerPinService, CustomerPinVerifier, CustomerImportService, CustomerEvidenceService],
+  exports: [CustomerPinService],
 })
 export class CustomersModule {}

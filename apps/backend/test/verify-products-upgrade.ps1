@@ -218,7 +218,8 @@ SELECT jsonb_build_array(
 '@
   $beforeCustomers = $customerBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
   Assert-Exit 'Falha ao capturar a base da Etapa 06.'
-  corepack yarn workspace @erp-system/backend db:migrate:deploy
+  Copy-Item -LiteralPath (Join-Path $migrationRoot '20261206000600_customers_credit') -Destination $legacy -Recurse
+  corepack yarn workspace @erp-system/backend exec prisma migrate deploy --config $config
   Assert-Exit 'Falha ao aplicar a Etapa 07 descartável.'
   $afterCustomers = $customerBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
   Assert-Exit 'Falha ao capturar o estoque depois da Etapa 07.'
@@ -230,9 +231,38 @@ SELECT jsonb_build_array(
   if ($beforeCustomers -cne $afterCustomers -or $stockRecords -cne $afterCustomerRoles -or $countsAfter -ne '136|0|0') {
     throw 'A Etapa 07 alterou registros, permissões legadas ou criou cadastros indevidos.'
   }
+  @'
+INSERT INTO "Customer" ("companyId","id","number","person","name","origin","createdById","updatedAt")
+VALUES ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000030',1,'INDIVIDUAL',
+        'Cliente fixture','FIXTURE','00000000-0000-4000-8000-000000000001',CURRENT_TIMESTAMP);
+'@ | docker exec -i $container psql -X -q -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha na preparação do cliente descartável.'
+  $posBaseline = @'
+SELECT jsonb_build_array(
+  (SELECT jsonb_agg(key ORDER BY key) FROM "Permission" WHERE key NOT LIKE 'pos.%'),
+  (SELECT to_jsonb(c) FROM "Customer" c),
+  (SELECT to_jsonb(p) FROM "StockPosition" p),
+  (SELECT to_jsonb(m) FROM "StockMovement" m),
+  (SELECT to_jsonb(v) FROM "StockValuation" v)
+);
+'@
+  $beforePos = $posBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar a base da Etapa 07.'
+  corepack yarn workspace @erp-system/backend db:migrate:deploy
+  Assert-Exit 'Falha ao aplicar a Etapa 08 descartável.'
+  $afterPos = $posBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir a base após a Etapa 08.'
+  $afterPosRoles = $snapshot | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir perfis depois da Etapa 08.'
+  $posCounts = 'SELECT (SELECT count(*) FROM "Permission"), (SELECT count(*) FROM "PosTerminal"), (SELECT count(*) FROM "PosSale"), (SELECT count(*) FROM "PosCreditObligation");' |
+    docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir a estrutura do PDV.'
+  if ($beforePos -cne $afterPos -or $afterPosRoles -cne $afterCustomerRoles -or $posCounts -ne '173|0|0|0') {
+    throw 'A Etapa 08 alterou registros, perfis ou criou operações de PDV indevidas.'
+  }
   corepack yarn workspace @erp-system/backend exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
   Assert-Exit 'Schema Prisma divergente após o upgrade.'
-  Write-Output 'Upgrade validado: organização, perfil personalizado, catálogo, fornecedor e estoque preservados. 136 permissões, sem criar cliente ou perfil de crédito.'
+  Write-Output 'Upgrade validado: organização, perfil personalizado, catálogo, fornecedor, estoque e cliente preservados. 173 permissões e nenhuma operação de PDV criada.'
 } finally {
   if ($started) { docker stop $container | Out-Null }
   $env:DATABASE_URL = $previousUrl

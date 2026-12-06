@@ -9,6 +9,25 @@ datasource db {
 }
 
 model User {
+  posCashActors PosCashMovement[] @relation("PosCashActor")
+  posCashApprovers PosCashMovement[] @relation("PosCashApprover")
+  posWithdrawalRequests PosWithdrawal[] @relation("PosWithdrawalRequester")
+  posWithdrawalDecisions PosWithdrawal[] @relation("PosWithdrawalDecider")
+  posClosings PosClosing[]
+  posCashCounts PosCashCount[]
+  posCashReviews PosCashReview[]
+  posReturnsRequested PosReturn[] @relation("PosReturnRequester")
+  posReturnsApproved PosReturn[] @relation("PosReturnApprover")
+  posRefundsConfirmed PosRefund[]
+  posPaymentsRecorded PosPayment[] @relation("PosPaymentRecorder")
+  posPaymentsConfirmed PosPayment[] @relation("PosPaymentConfirmer")
+  posCreditExceptions PosCreditException[]
+  posSales PosSale[]
+  posTerminalsCreated PosTerminal[] @relation("PosTerminalCreator")
+  posSessionsOperated PosSession[] @relation("PosSessionOperator")
+  posSessionsOpened PosSession[] @relation("PosSessionOpener")
+  posSessionsOffered PosSession[] @relation("PosSessionNextOperator")
+  posCommands PosCommand[]
   customerEvidenceIssued CustomerEvidenceApproval[] @relation("CustomerEvidenceIssuer")
   customerEvidenceOperators CustomerEvidenceApproval[] @relation("CustomerEvidenceOperator")
   customersCreated Customer[] @relation("CustomerCreatedBy")
@@ -85,6 +104,11 @@ model Company {
 }
 
 model Branch {
+  posPaymentPolicy PosPaymentPolicy?
+  posPaymentProviders PosPaymentProvider[]
+  posPriceTiers PosPriceTier[]
+  posTerminals PosTerminal[]
+  posCommands PosCommand[]
   customerEvidenceApprovals CustomerEvidenceApproval[]
   customerImports CustomerImportBatch[]
   companyId    String       @db.Uuid
@@ -134,6 +158,7 @@ model Membership {
 }
 
 model Role {
+  posAuthority PosAuthority?
   customerCreditAuthority CustomerCreditAuthority?
   companyId   String           @db.Uuid
   id          String           @default(uuid()) @db.Uuid
@@ -277,6 +302,7 @@ model Brand {
 }
 
 model MeasureUnit {
+  posSaleItems PosSaleItem[]
   companyId   String              @db.Uuid
   id          String              @default(uuid()) @db.Uuid
   company     Company             @relation(fields: [companyId], references: [id], onDelete: Restrict)
@@ -298,6 +324,8 @@ model MeasureUnit {
 }
 
 model Product {
+  posSaleItems PosSaleItem[]
+  posPriceTiers PosPriceTier[]
   companyId      String      @db.Uuid
   id             String      @default(uuid()) @db.Uuid
   company        Company     @relation(fields: [companyId], references: [id], onDelete: Restrict)
@@ -755,6 +783,7 @@ model StockProductPolicy {
 }
 
 model StockLocation {
+  posSaleItems PosSaleItem[]
   companyId   String            @db.Uuid
   branchId    String            @db.Uuid
   id          String            @default(uuid()) @db.Uuid
@@ -795,6 +824,7 @@ model StockLot {
 }
 
 model StockPosition {
+  posAllocations PosAllocation[]
   companyId     String              @db.Uuid
   branchId      String              @db.Uuid
   id            String              @default(uuid()) @db.Uuid
@@ -861,6 +891,8 @@ model StockOperation {
 }
 
 model StockMovement {
+  posReturns PosReturnStock[]
+  posAllocations PosAllocation[]
   companyId      String             @db.Uuid
   branchId       String             @db.Uuid
   id             String             @default(uuid()) @db.Uuid
@@ -907,6 +939,7 @@ model StockMovement {
 }
 
 model StockHold {
+  posAllocation PosAllocation?
   companyId  String        @db.Uuid
   branchId   String        @db.Uuid
   id         String        @default(uuid()) @db.Uuid
@@ -1111,6 +1144,9 @@ enum CustomerImportStatus {
 }
 
 model Customer {
+  posCreditReservations PosCreditReservation[]
+  posCreditObligations PosCreditObligation[]
+  posSales PosSale[]
   evidenceApprovals CustomerEvidenceApproval[]
   companyId String @db.Uuid
   id String @default(uuid()) @db.Uuid
@@ -1265,6 +1301,9 @@ model CustomerCreditProfile {
 }
 
 model CustomerAuthorizedBuyer {
+  posCreditReservations PosCreditReservation[]
+  posCreditObligations PosCreditObligation[]
+  posSales PosSale[]
   companyId String @db.Uuid
   customerId String @db.Uuid
   id String @default(uuid()) @db.Uuid
@@ -1382,4 +1421,588 @@ model CustomerEvidenceApproval {
 
   @@id([companyId,id])
   @@index([companyId,customerId,expiresAt])
+}
+
+enum PosTerminalState {
+  ACTIVE
+  INACTIVE
+  MAINTENANCE
+}
+
+enum PosSessionState {
+  OPEN
+  CLOSING
+  CLOSED
+}
+
+model PosTerminal {
+  posPaymentProviders PosPaymentProvider[]
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  branch Branch @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  number Int
+  name String @db.VarChar(100)
+  description String? @db.VarChar(240)
+  location String? @db.VarChar(100)
+  equipmentRef String? @db.VarChar(80)
+  state PosTerminalState @default(ACTIVE)
+  createdById String @db.Uuid
+  createdBy User @relation("PosTerminalCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  sessions PosSession[]
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, number])
+}
+
+model PosSession {
+  cashMovements PosCashMovement[]
+  withdrawals PosWithdrawal[]
+  closing PosClosing?
+  returns PosReturn[]
+  sales PosSale[]
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  terminalId String @db.Uuid
+  terminal PosTerminal @relation(fields: [companyId, branchId, terminalId], references: [companyId, branchId, id], onDelete: Restrict)
+  operatorId String @db.Uuid
+  operator User @relation("PosSessionOperator", fields: [operatorId], references: [id], onDelete: Restrict)
+  openedById String @db.Uuid
+  openedBy User @relation("PosSessionOpener", fields: [openedById], references: [id], onDelete: Restrict)
+  nextOperatorId String? @db.Uuid
+  nextOperator User? @relation("PosSessionNextOperator", fields: [nextOperatorId], references: [id], onDelete: Restrict)
+  handoffUntil DateTime? @db.Timestamptz(3)
+  state PosSessionState @default(OPEN)
+  opening Decimal @db.Decimal(16, 2)
+  notes String? @db.VarChar(240)
+  openedAt DateTime @default(now()) @db.Timestamptz(3)
+  closedAt DateTime? @db.Timestamptz(3)
+
+  @@id([companyId, branchId, id])
+  @@index([companyId, branchId, operatorId, openedAt])
+  @@index([companyId, branchId, terminalId, openedAt])
+}
+
+model PosCommand {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  key String @db.VarChar(80)
+  branch Branch @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  fingerprint String @db.Char(64)
+  actorId String @db.Uuid
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  result Json
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([companyId, key])
+}
+
+enum PosSaleState {
+  DRAFT
+  SUSPENDED
+  PAYMENT_PENDING
+  COMPLETED
+  CANCELLED
+}
+
+model PosSale {
+  returns PosReturn[]
+  payments PosPayment[]
+  creditReservation PosCreditReservation?
+  creditObligation PosCreditObligation?
+  creditException PosCreditException?
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  sessionId String @db.Uuid
+  session PosSession @relation(fields: [companyId,branchId,sessionId], references: [companyId,branchId,id], onDelete: Restrict)
+  operatorId String @db.Uuid
+  operator User @relation(fields: [operatorId], references: [id], onDelete: Restrict)
+  number Int
+  customerId String? @db.Uuid
+  customer Customer? @relation(fields: [companyId,customerId], references: [companyId,id], onDelete: Restrict)
+  buyerId String? @db.Uuid
+  buyer CustomerAuthorizedBuyer? @relation(fields: [companyId,customerId,buyerId], references: [companyId,customerId,id], onDelete: Restrict)
+  state PosSaleState @default(DRAFT)
+  revision Int @default(1)
+  subtotal Decimal @default(0) @db.Decimal(16,2)
+  discounts Decimal @default(0) @db.Decimal(16,2)
+  surcharge Decimal @default(0) @db.Decimal(16,2)
+  total Decimal @default(0) @db.Decimal(16,2)
+  cart Json
+  reason String? @db.VarChar(240)
+  approvedRevision Int?
+  approvedById String? @db.Uuid
+  approvalUntil DateTime? @db.Timestamptz(3)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  preparedUntil DateTime? @db.Timestamptz(3)
+  completedAt DateTime? @db.Timestamptz(3)
+  items PosSaleItem[]
+
+  @@id([companyId,branchId,id])
+  @@unique([companyId,branchId,number])
+  @@index([companyId,branchId,sessionId,state])
+  @@index([companyId,branchId,createdAt,id])
+}
+
+model PosSaleItem {
+  returnItems PosReturnItem[]
+  allocations PosAllocation[]
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  saleId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  sale PosSale @relation(fields: [companyId,branchId,saleId], references: [companyId,branchId,id], onDelete: Restrict)
+  productId String @db.Uuid
+  product Product @relation(fields: [companyId,productId], references: [companyId,id], onDelete: Restrict)
+  unitId String @db.Uuid
+  unit MeasureUnit @relation(fields: [companyId,unitId], references: [companyId,id], onDelete: Restrict)
+  locationId String? @db.Uuid
+  location StockLocation? @relation(fields: [companyId,branchId,locationId], references: [companyId,branchId,id], onDelete: Restrict)
+  line Int
+  name String @db.VarChar(160)
+  quantity Decimal @db.Decimal(20,6)
+  factor Decimal @db.Decimal(20,6)
+  baseQuantity Decimal @db.Decimal(20,6)
+  unitPrice Decimal @db.Decimal(18,4)
+  source String @db.VarChar(32)
+  sourceId String? @db.Uuid
+  gross Decimal @db.Decimal(16,2)
+  discount Decimal @db.Decimal(16,2)
+  surcharge Decimal @db.Decimal(16,2)
+  total Decimal @db.Decimal(16,2)
+  tracked Boolean
+
+  @@id([companyId,branchId,saleId,id])
+  @@unique([companyId,branchId,saleId,line])
+}
+
+model PosPriceTier {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  branch Branch @relation(fields: [companyId,branchId], references: [companyId,id], onDelete: Restrict)
+  productId String @db.Uuid
+  product Product @relation(fields: [companyId,productId], references: [companyId,id], onDelete: Restrict)
+  minimum Decimal @db.Decimal(20,6)
+  price Decimal @db.Decimal(18,4)
+  enabled Boolean @default(true)
+
+  @@id([companyId,branchId,id])
+  @@unique([companyId,branchId,productId,minimum])
+}
+
+model PosAuthority {
+  companyId String @db.Uuid
+  roleId String @db.Uuid
+  role Role @relation(fields: [companyId,roleId], references: [companyId,id], onDelete: Restrict)
+  discountPercent Decimal @db.Decimal(5,2)
+  creditException Decimal @default(0) @db.Decimal(16,2)
+  withdrawalApproval Decimal @default(0) @db.Decimal(16,2)
+
+  @@id([companyId,roleId])
+}
+
+enum PosPaymentKind {
+  CASH
+  PIX
+  DEBIT
+  CREDIT
+  CREDIT_INSTALLMENT
+  FOOD_VOUCHER
+  MEAL_VOUCHER
+  STORE_CREDIT
+  OTHER
+}
+enum PosPaymentState {
+  PENDING
+  INTERNAL
+  MANUAL_CONFIRMED
+  REJECTED
+  DIVERGENT
+  REFUND_PENDING
+  REFUNDED
+}
+
+model PosPaymentPolicy {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  branch Branch @relation(fields: [companyId,branchId], references: [companyId,id], onDelete: Restrict)
+  enabled PosPaymentKind[] @default([CASH])
+  maxInstallments Int @default(1)
+  minimumInstallment Decimal @default(0) @db.Decimal(16,2)
+  vouchers String[] @default([]) @db.Uuid
+  blindClosing Boolean @default(true)
+  closingTolerance Decimal @default(0) @db.Decimal(16,2)
+  allowOverdueException Boolean @default(false)
+
+  @@id([companyId,branchId])
+}
+
+model PosPaymentProvider {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  branch Branch @relation(fields: [companyId,branchId], references: [companyId,id], onDelete: Restrict)
+  code String @db.VarChar(32)
+  name String @db.VarChar(100)
+  merchantRef String @db.VarChar(64)
+  terminalRef String @db.VarChar(64)
+  terminalId String? @db.Uuid
+  terminal PosTerminal? @relation(fields: [companyId,branchId,terminalId], references: [companyId,branchId,id], onDelete: Restrict)
+  methods PosPaymentKind[]
+  brands String[] @default([])
+  active Boolean @default(true)
+  fees PosPaymentFee[]
+  payments PosPayment[]
+
+  @@id([companyId,branchId,id])
+  @@unique([companyId,code,merchantRef,terminalRef])
+}
+
+model PosPaymentFee {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  providerId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  provider PosPaymentProvider @relation(fields: [companyId,branchId,providerId], references: [companyId,branchId,id], onDelete: Restrict)
+  kind PosPaymentKind
+  brand String @db.VarChar(32)
+  installments Int
+  rate Decimal @db.Decimal(5,2)
+  settlementDays Int
+  startsAt DateTime @db.Timestamptz(3)
+  endsAt DateTime @db.Timestamptz(3)
+
+  @@id([companyId,branchId,id])
+}
+
+model PosPayment {
+  refunds PosRefund[]
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  saleId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  sale PosSale @relation(fields: [companyId,branchId,saleId], references: [companyId,branchId,id], onDelete: Restrict)
+  providerId String? @db.Uuid
+  provider PosPaymentProvider? @relation(fields: [companyId,branchId,providerId], references: [companyId,branchId,id], onDelete: Restrict)
+  kind PosPaymentKind
+  state PosPaymentState
+  amount Decimal @db.Decimal(16,2)
+  tendered Decimal? @db.Decimal(16,2)
+  change Decimal? @db.Decimal(16,2)
+  brand String? @db.VarChar(32)
+  installments Int @default(1)
+  schedule Json?
+  feeRate Decimal? @db.Decimal(5,2)
+  estimatedFee Decimal? @db.Decimal(16,2)
+  estimatedNet Decimal? @db.Decimal(16,2)
+  providerSnapshot Json?
+  externalKey String? @db.Char(64)
+  externalReference String? @db.VarChar(64)
+  nsu String? @db.VarChar(12)
+  authorizationRef String? @db.VarChar(12)
+  endToEndId String? @db.VarChar(32)
+  recordedById String @db.Uuid
+  recordedBy User @relation("PosPaymentRecorder", fields: [recordedById], references: [id], onDelete: Restrict)
+  confirmedById String? @db.Uuid
+  confirmedBy User? @relation("PosPaymentConfirmer", fields: [confirmedById], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  confirmedAt DateTime? @db.Timestamptz(3)
+
+  @@id([companyId,branchId,saleId,id])
+  @@unique([companyId,externalKey])
+  @@index([companyId,branchId,state,createdAt])
+}
+
+model PosAllocation {
+  returns PosReturnStock[]
+  @@unique([companyId,branchId,saleId,itemId,id])
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  saleId String @db.Uuid
+  itemId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  item PosSaleItem @relation(fields: [companyId,branchId,saleId,itemId], references: [companyId,branchId,saleId,id], onDelete: Restrict)
+  positionId String @db.Uuid
+  position StockPosition @relation(fields: [companyId,branchId,positionId], references: [companyId,branchId,id], onDelete: Restrict)
+  holdId String @db.Uuid
+  hold StockHold @relation(fields: [companyId,branchId,holdId], references: [companyId,branchId,id], onDelete: Restrict)
+  quantity Decimal @db.Decimal(20,6)
+  releasedAt DateTime? @db.Timestamptz(3)
+  issuedId String? @db.Uuid
+  issued StockMovement? @relation(fields: [companyId,branchId,issuedId], references: [companyId,branchId,id], onDelete: Restrict)
+
+  @@id([companyId,branchId,id])
+  @@unique([companyId,branchId,holdId])
+  @@index([companyId,branchId,saleId])
+}
+
+model PosCreditReservation {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  saleId String @db.Uuid
+  sale PosSale @relation(fields: [companyId,branchId,saleId], references: [companyId,branchId,id], onDelete: Restrict)
+  customerId String @db.Uuid
+  customer Customer @relation(fields: [companyId,customerId], references: [companyId,id], onDelete: Restrict)
+  buyerId String? @db.Uuid
+  buyer CustomerAuthorizedBuyer? @relation(fields: [companyId,customerId,buyerId], references: [companyId,customerId,id], onDelete: Restrict)
+  amount Decimal @db.Decimal(16,2)
+  dueDate DateTime @db.Date
+  expiresAt DateTime @db.Timestamptz(3)
+  revision Int
+  policyRevision Int
+  customerRevision Int
+  credentialDigest String @db.Char(64)
+  consumedAt DateTime? @db.Timestamptz(3)
+  releasedAt DateTime? @db.Timestamptz(3)
+  exceptionAmount Decimal? @db.Decimal(16,2)
+  exceptionOverdue Boolean @default(false)
+
+  @@id([companyId,branchId,saleId])
+  @@index([companyId,customerId,expiresAt])
+}
+
+model PosCreditObligation {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  saleId String @db.Uuid
+  sale PosSale @relation(fields: [companyId,branchId,saleId], references: [companyId,branchId,id], onDelete: Restrict)
+  customerId String @db.Uuid
+  customer Customer @relation(fields: [companyId,customerId], references: [companyId,id], onDelete: Restrict)
+  buyerId String? @db.Uuid
+  buyer CustomerAuthorizedBuyer? @relation(fields: [companyId,customerId,buyerId], references: [companyId,customerId,id], onDelete: Restrict)
+  original Decimal @db.Decimal(16,2)
+  dueDate DateTime @db.Date
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([companyId,branchId,saleId])
+  @@index([companyId,customerId,dueDate])
+}
+
+model PosCreditException {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  saleId String @db.Uuid
+  sale PosSale @relation(fields: [companyId,branchId,saleId], references: [companyId,branchId,id], onDelete: Restrict)
+  revision Int
+  authorizedAmount Decimal @db.Decimal(16,2)
+  maxExcess Decimal @db.Decimal(16,2)
+  allowOverdue Boolean
+  approvedById String @db.Uuid
+  approver User @relation(fields: [approvedById], references: [id], onDelete: Restrict)
+  expiresAt DateTime @db.Timestamptz(3)
+  usedAt DateTime? @db.Timestamptz(3)
+
+  @@id([companyId,branchId,saleId])
+}
+
+enum PosCashKind {
+  OPENING
+  SUPPLY
+  WITHDRAWAL
+  SALE
+  REFUND
+  CORRECTION_IN
+  CORRECTION_OUT
+}
+enum PosRequestState {
+  PENDING
+  APPROVED
+  REJECTED
+}
+enum PosCondition {
+  SELLABLE
+  CHECKING
+  DAMAGED
+  LOSS
+}
+enum PosRefundState {
+  PENDING
+  CONFIRMED
+}
+enum PosReviewState {
+  REVIEWED
+  DISCREPANCY
+  RECONCILED
+}
+
+model PosCashMovement {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  sessionId String @db.Uuid
+  session PosSession @relation(fields: [companyId,branchId,sessionId], references: [companyId,branchId,id], onDelete: Restrict)
+  kind PosCashKind
+  originId String @db.Uuid
+  amount Decimal @db.Decimal(16,2)
+  actorId String @db.Uuid
+  actor User @relation("PosCashActor", fields: [actorId], references: [id], onDelete: Restrict)
+  approvedById String? @db.Uuid
+  approver User? @relation("PosCashApprover", fields: [approvedById], references: [id], onDelete: Restrict)
+  reference String? @db.VarChar(100)
+  reason String @db.VarChar(240)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([companyId,branchId,id])
+  @@unique([companyId,branchId,sessionId,kind,originId])
+  @@index([companyId,branchId,sessionId,createdAt])
+}
+
+model PosWithdrawal {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  sessionId String @db.Uuid
+  session PosSession @relation(fields: [companyId,branchId,sessionId], references: [companyId,branchId,id], onDelete: Restrict)
+  requesterId String @db.Uuid
+  requester User @relation("PosWithdrawalRequester", fields: [requesterId], references: [id], onDelete: Restrict)
+  deciderId String? @db.Uuid
+  decider User? @relation("PosWithdrawalDecider", fields: [deciderId], references: [id], onDelete: Restrict)
+  amount Decimal @db.Decimal(16,2)
+  reason String @db.VarChar(240)
+  destination String @db.VarChar(100)
+  state PosRequestState @default(PENDING)
+  decidedAt DateTime? @db.Timestamptz(3)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([companyId,branchId,id])
+  @@index([companyId,branchId,sessionId,state])
+}
+
+model PosClosing {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  sessionId String @db.Uuid
+  session PosSession @relation(fields: [companyId,branchId,sessionId], references: [companyId,branchId,id], onDelete: Restrict)
+  operatorId String @db.Uuid
+  operator User @relation(fields: [operatorId], references: [id], onDelete: Restrict)
+  expected Decimal @db.Decimal(18,2)
+  tolerance Decimal @db.Decimal(16,2)
+  totals Json
+  blind Boolean
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  counts PosCashCount[]
+  reviews PosCashReview[]
+
+  @@id([companyId,branchId,sessionId])
+}
+
+model PosCashCount {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  sessionId String @db.Uuid
+  number Int
+  closing PosClosing @relation(fields: [companyId,branchId,sessionId], references: [companyId,branchId,sessionId], onDelete: Restrict)
+  actorId String @db.Uuid
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  counted Decimal @db.Decimal(16,2)
+  difference Decimal @db.Decimal(18,2)
+  reason String? @db.VarChar(240)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([companyId,branchId,sessionId,number])
+}
+
+model PosCashReview {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  sessionId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  closing PosClosing @relation(fields: [companyId,branchId,sessionId], references: [companyId,branchId,sessionId], onDelete: Restrict)
+  reviewerId String @db.Uuid
+  reviewer User @relation(fields: [reviewerId], references: [id], onDelete: Restrict)
+  countNumber Int
+  state PosReviewState
+  note String @db.VarChar(240)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([companyId,branchId,id])
+  @@index([companyId,branchId,sessionId,createdAt])
+}
+
+model PosReturn {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  saleId String @db.Uuid
+  sale PosSale @relation(fields: [companyId,branchId,saleId], references: [companyId,branchId,id], onDelete: Restrict)
+  sessionId String @db.Uuid
+  session PosSession @relation(fields: [companyId,branchId,sessionId], references: [companyId,branchId,id], onDelete: Restrict)
+  requesterId String @db.Uuid
+  requester User @relation("PosReturnRequester", fields: [requesterId], references: [id], onDelete: Restrict)
+  approverId String? @db.Uuid
+  approver User? @relation("PosReturnApprover", fields: [approverId], references: [id], onDelete: Restrict)
+  state PosRequestState @default(PENDING)
+  total Decimal @default(0) @db.Decimal(16,2)
+  reason String @db.VarChar(240)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  decidedAt DateTime? @db.Timestamptz(3)
+  items PosReturnItem[]
+  refunds PosRefund[]
+
+  @@id([companyId,branchId,id])
+  @@unique([companyId,branchId,saleId,id])
+  @@index([companyId,branchId,saleId,state])
+}
+
+model PosReturnItem {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  saleId String @db.Uuid
+  returnId String @db.Uuid
+  itemId String @db.Uuid
+  parent PosReturn @relation(fields: [companyId,branchId,saleId,returnId], references: [companyId,branchId,saleId,id], onDelete: Restrict)
+  item PosSaleItem @relation(fields: [companyId,branchId,saleId,itemId], references: [companyId,branchId,saleId,id], onDelete: Restrict)
+  quantity Decimal @db.Decimal(20,6)
+  value Decimal @default(0) @db.Decimal(16,2)
+  condition PosCondition
+  moves PosReturnStock[]
+
+  @@id([companyId,branchId,saleId,returnId,itemId])
+  @@index([companyId,branchId,saleId,itemId])
+}
+
+model PosReturnStock {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  saleId String @db.Uuid
+  returnId String @db.Uuid
+  itemId String @db.Uuid
+  allocationId String @db.Uuid
+  parent PosReturnItem @relation(fields: [companyId,branchId,saleId,returnId,itemId], references: [companyId,branchId,saleId,returnId,itemId], onDelete: Restrict)
+  allocation PosAllocation @relation(fields: [companyId,branchId,saleId,itemId,allocationId], references: [companyId,branchId,saleId,itemId,id], onDelete: Restrict)
+  movementId String @db.Uuid
+  movement StockMovement @relation(fields: [companyId,branchId,movementId], references: [companyId,branchId,id], onDelete: Restrict)
+  quantity Decimal @db.Decimal(20,6)
+
+  @@id([companyId,branchId,saleId,returnId,itemId,allocationId])
+  @@index([companyId,branchId,allocationId])
+}
+
+model PosRefund {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  saleId String @db.Uuid
+  paymentId String @db.Uuid
+  payment PosPayment @relation(fields: [companyId,branchId,saleId,paymentId], references: [companyId,branchId,saleId,id], onDelete: Restrict)
+  kind PosPaymentKind
+  returnId String? @db.Uuid
+  origin PosReturn? @relation(fields: [companyId,branchId,saleId,returnId], references: [companyId,branchId,saleId,id], onDelete: Restrict)
+  amount Decimal @db.Decimal(16,2)
+  state PosRefundState
+  reason String @db.VarChar(240)
+  settlementRef String? @db.VarChar(64)
+  externalKey String? @db.Char(64)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  confirmedById String? @db.Uuid
+  confirmer User? @relation(fields: [confirmedById], references: [id], onDelete: Restrict)
+  confirmedAt DateTime? @db.Timestamptz(3)
+
+  @@id([companyId,branchId,id])
+  @@unique([companyId,externalKey])
+  @@index([companyId,branchId,saleId,paymentId])
 }

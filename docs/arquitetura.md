@@ -1,5 +1,7 @@
 # Arquitetura do back-end
 
+A validação de capacidade inicial trata do backend de pequenos estabelecimentos. Os critérios, a topologia ensaiada e os requisitos de homologação comercial estão registrados separadamente. [Homologação inicial do PDV](pdv-homologacao.md)
+
 A API central será um monólito modular. Um único processo NestJS atende o ERP web e o PDV desktop. Cada módulo tem uma responsabilidade de negócio e expõe aos demais módulos apenas os serviços necessários. Essa organização permite desenvolver e testar cada domínio enquanto a API continua simples de executar.
 
 O produto terá duas modalidades futuras, ERP Desktop instalado no Windows e ERP Cloud Multi-Tenant SaaS. As duas compartilharão a base de código e as regras de negócio sempre que possível. [Decisão de implantação](implantacao.md)
@@ -63,3 +65,9 @@ Na Etapa 06, o `InventoryModule` implementa o controle físico, a valoração e 
 Na Etapa 07, `CustomersModule` compartilha o cadastro e o perfil de crédito entre filiais autorizadas da empresa. A API separa projeção pessoal, autorização de crédito e credenciais. A reserva persistente das tentativas ocorre antes da verificação Argon2id. Vendas, reservas de limite e registros financeiros terão contratos próprios. [Guia de clientes](clientes.md)
 
 A migração da Etapa 07 foi aplicada ao ambiente local de desenvolvimento após ensaio de upgrade e restauração do backup. Evidência independente, redução de exposição de dados pessoais, orçamento persistente e rotação supervisionada do pepper fazem parte do desenho comum ao ERP Desktop On-Premise e Cloud Multi-Tenant SaaS. A avaliação de RLS e os testes de carga do futuro PDV permanecem no planejamento de produção. [Revisão da Etapa 07](clientes-revisao.md)
+
+O `PosModule` usa o RBAC da organização para empresa e filial, a precificação do catálogo, o ledger do estoque e a verificação individual do PIN do cliente. As escritas respeitam o protocolo comum de coordenação por empresa. Recebimento externo e finalização são comandos distintos. A finalização grava venda, pagamentos, caixa, baixa e obrigação de crédito na mesma transação PostgreSQL. Reservas e estados persistidos permitem recuperar uma operação interrompida entre a conferência externa e a conclusão. [Operação e validação do PDV](pdv.md)
+
+A fila local do PDV limita a admissão por empresa e processo. A linha da empresa no PostgreSQL serializa a autorização e a gravação entre processos, inclusive quando Desktop ou Cloud executam concorrência sobre a mesma base. Os índices protegem cada identificador de confirmação de pagamento dentro do seu escopo. A migração da Etapa 08 incorpora essas restrições enquanto permanece pendente no banco local. [Revisão complementar](pdv-revisao.md)
+
+A arquitetura mantém a linha da empresa como ponto de coordenação com organização, catálogo, fornecedores, estoque e crediário. No registro de pagamento, o bloqueio compartilhado dessa linha permite que vendas distintas avancem simultaneamente. A chave idempotente empresarial e a linha da venda recebem bloqueios próprios. Confirmação externa, fechamento, conclusões e os escritores legados continuam adquirindo o bloqueio exclusivo da empresa. [Revisão de concorrência](pdv-concorrencia.md)

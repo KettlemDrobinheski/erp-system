@@ -226,6 +226,8 @@ export class StockMovementsService {
   private async findHold(op: Operation, branchId: string, id: string) {
     const row = await op.tx.stockHold.findUnique({ where: { companyId_branchId_id: { companyId: op.ctx.companyId, branchId, id } } });
     if (!row) throw new NotFoundException('Retenção indisponível.');
+    if (await op.tx.posAllocation.findUnique({ where: { companyId_branchId_holdId: { companyId: op.ctx.companyId, branchId, holdId: id } },
+      select: { id: true } })) throw new ConflictException('Use o fluxo da venda para alterar esta retenção.');
     return row;
   }
 }

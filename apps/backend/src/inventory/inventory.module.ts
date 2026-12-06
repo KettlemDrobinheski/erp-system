@@ -18,5 +18,6 @@ import { StockWorkflowsService } from './workflows.service';
   controllers: [StockMovementsController, StockWorkflowsController, BranchStockReportsController,
     CompanyStockReportsController, BranchStockSettingsController, CompanyStockSettingsController],
   providers: [InventoryLedger, StockMovementsService, StockWorkflowsService, StockCountsService, StockReportsService, StockSettingsService],
+  exports: [InventoryLedger],
 })
 export class InventoryModule {}

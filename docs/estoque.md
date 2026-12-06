@@ -35,6 +35,8 @@ Para criar uma transferência, envie `targetBranchId`, `justification` e `items`
 
 ## Concorrência e capacidade
 
+O PDV continua usando o ledger e a mesma ordem de entrada das escritas empresariais para reservas, baixas e devoluções. Qualquer separação futura entre posições precisará preservar o saldo, a valorização compartilhada por produto e filial, o inventário cego e a aquisição das origens e destinos de uma transferência em ordem previsível. [Revisão de concorrência do PDV](pdv-concorrencia.md)
+
 A ordem atual começa pela linha da empresa. Durante a expedição, os itens são processados por posição de origem e identificador, e cada atualização de posição precede a conclusão do cabeçalho. Filiais da mesma empresa compartilham a fila de escritas. Com vários caixas, uma operação extensa pode aumentar a espera dos demais. A homologação do PDV deve incluir testes de carga com caixas simultâneos, recebimentos e inventários, medindo latência, espera por lock e taxa de rollback. Se a fila se tornar um gargalo, a evolução é bloquear somente os saldos envolvidos, ordenados por empresa, filial, produto, localização e lote, e validar novamente operações cruzadas e alterações de autorização.
 
 ## Revisão dos requisitos

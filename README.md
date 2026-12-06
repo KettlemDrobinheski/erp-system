@@ -116,3 +116,7 @@ O [guia de estoque](docs/estoque.md) descreve saldos, movimentos, inventários, 
 O [guia de clientes](docs/clientes.md) cobre cadastro, privacidade, alçadas de crédito, compradores e PIN, além da importação cadastral. PDV, vendas, reservas de crédito, contas a receber e importação de dívidas permanecem no planejamento.
 
 A Etapa 07 está concluída no ambiente de desenvolvimento. A migração `20261206000600_customers_credit` foi aplicada somente ao `erp_dev` local. A [matriz de revisão](docs/clientes-revisao.md) registra a cobertura e as pendências de homologação.
+
+## Etapa 08 — Vendas e sistema de caixa (PDV)
+
+O backend versionado inclui terminais, sessões de caixa, vendas, pagamentos registrados manualmente, crediário, sangrias, fechamento cego, devoluções e relatórios operacionais. A migração `20261206000700_pos_sales` foi aplicada e validada em `erp_dev`. [Operação e validação do PDV](docs/pdv.md) · [Vendas](docs/vendas.md) · [Pagamentos e crediário](docs/pagamentos.md)
