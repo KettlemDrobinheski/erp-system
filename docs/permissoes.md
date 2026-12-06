@@ -74,3 +74,26 @@ As 61 chaves anteriores são preservadas. O complemento adiciona 12 chaves, tota
 | Operador de caixa | Sem permissões de fornecedores no perfil inicial. |
 
 Em empresas já existentes, o proprietário pode incorporar essas chaves aos papéis por `PATCH /companies/{companyId}/roles/{roleId}`, preservando na lista as permissões que deseja manter. O vínculo e o escopo de filial continuam obrigatórios. `suppliers.history.read` permite consultar apenas as categorias autorizadas pelas chaves de leitura individuais. [Guia de fornecedores](fornecedores.md)
+
+## Estoque — Etapa 06
+
+A migração preserva as 73 chaves existentes e adiciona 30, totalizando 103. Os proprietários podem conceder as novas permissões aos perfis existentes, inclusive personalizados, dentro dos respectivos escopos. Provisionamentos novos usam os perfis iniciais definidos no catálogo. A política geral de estoque é exclusiva do proprietário.
+
+| Grupo | Chaves |
+| --- | --- |
+| Consulta e custo | `inventory.availability.read`, `inventory.cost.read`, `inventory.valuation.read` |
+| Movimentação | `inventory.initial_balance.create`, `inventory.entries.create`, `inventory.exits.create`, `inventory.losses.create`, `inventory.movements.read`, `inventory.movements.reverse` |
+| Localização, lotes e retenções | `inventory.locations.read`, `inventory.locations.manage`, `inventory.locations.transfer`, `inventory.lots.read`, `inventory.lots.manage`, `inventory.blocks.manage` |
+| Inventários e ajustes | `inventory.counts.create`, `inventory.counts.record`, `inventory.counts.review`, `inventory.counts.approve`, `inventory.adjustments.request`, `inventory.adjustments.approve` |
+| Transferências | `inventory.transfers.create`, `inventory.transfers.approve`, `inventory.transfers.dispatch`, `inventory.transfers.receive`, `inventory.transfers.resolve` |
+| Política e relatórios | `inventory.negative.authorize`, `inventory.settings.manage`, `inventory.reports.read`, `inventory.reports.export` |
+
+Consulte as regras de filial, visibilidade de custos e idempotência no [guia de estoque](estoque.md).
+
+| Perfil inicial | Estoque |
+| --- | --- |
+| Proprietário | Política, operações, aprovações, custos e relatórios. |
+| Gerente | Operação e aprovação de estoque, contagem, transferências, custos e relatórios. Pode receber autorização explícita de saldo negativo. |
+| Estoquista | Consulta operacional, entradas sem custo informado, perdas, registro de contagem e solicitação de ajuste. |
+| Operador de caixa | Consulta de disponibilidade. |
+| Financeiro | Consulta física, custos, valorização, movimentos, relatórios e exportações. |

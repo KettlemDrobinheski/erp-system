@@ -57,3 +57,5 @@ Com Prisma e pooling, a aplicação poderia definir o contexto com `set_config(.
 ### Planejamento de segurança para produção
 
 Antes da operação comercial, avaliar RLS em uma homologação com o mesmo pool e os mesmos papéis de banco previstos para produção. A avaliação deve cobrir ausência de contexto, alternância entre tenants em conexões reaproveitadas, leitura e escrita cruzadas, provisionamento, tarefas internas, auditoria, migrações, backup e restauração. Registrar o impacto sobre latência, operação e recuperação antes de decidir pela adoção. A aplicação em produção depende dessa avaliação e de aprovação específica.
+
+Na Etapa 06, o `InventoryModule` implementa o controle físico, a valoração e os fluxos de inventário e transferência. O ledger é comum às duas modalidades de implantação e usa as fronteiras de autorização e transação existentes. [Guia de estoque](estoque.md)

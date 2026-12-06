@@ -22,6 +22,36 @@ export const permissions = [
   'suppliers.contacts.manage', 'suppliers.products.read', 'suppliers.products.manage',
   'suppliers.cost.read', 'suppliers.cost.update', 'suppliers.commercial.read',
   'suppliers.commercial.manage', 'suppliers.history.read',
+  'inventory.availability.read',
+  'inventory.cost.read',
+  'inventory.valuation.read',
+  'inventory.initial_balance.create',
+  'inventory.entries.create',
+  'inventory.exits.create',
+  'inventory.losses.create',
+  'inventory.movements.read',
+  'inventory.movements.reverse',
+  'inventory.locations.read',
+  'inventory.locations.manage',
+  'inventory.locations.transfer',
+  'inventory.lots.read',
+  'inventory.lots.manage',
+  'inventory.blocks.manage',
+  'inventory.counts.create',
+  'inventory.counts.record',
+  'inventory.counts.review',
+  'inventory.counts.approve',
+  'inventory.adjustments.request',
+  'inventory.adjustments.approve',
+  'inventory.transfers.create',
+  'inventory.transfers.approve',
+  'inventory.transfers.dispatch',
+  'inventory.transfers.receive',
+  'inventory.transfers.resolve',
+  'inventory.negative.authorize',
+  'inventory.settings.manage',
+  'inventory.reports.read',
+  'inventory.reports.export',
 ] as const;
 
 export type PermissionKey = typeof permissions[number];
@@ -30,17 +60,23 @@ const branchAccess = ['companies.read', 'branches.read'] as const;
 const cashier = [
   ...branchAccess, 'sales.create', 'cash.open', 'cash.close', 'cash.closing.read_own',
   'cash.closing.print', 'cash.closing.reprint', 'products.read', 'products.price.read',
+  'inventory.availability.read',
 ] as const satisfies readonly PermissionKey[];
 const stock = [
   ...branchAccess, 'products.read', 'products.create', 'products.update', 'inventory.read', 'inventory.manage',
   'categories.read', 'categories.manage', 'brands.read', 'brands.manage', 'units.read', 'units.manage',
   'suppliers.read', 'suppliers.products.read',
+  'inventory.availability.read', 'inventory.locations.read', 'inventory.lots.read',
+  'inventory.movements.read', 'inventory.entries.create', 'inventory.losses.create',
+  'inventory.counts.record', 'inventory.adjustments.request',
 ] as const satisfies readonly PermissionKey[];
 const finance = [
   ...branchAccess, 'finance.read', 'finance.manage', 'cash.closing.read_all', 'cash.closing.review',
   'cash.closing.approve', 'cash.closing.export', 'cash.reconciliation', 'reports.read', 'reports.export',
   'products.read', 'products.cost.read', 'products.price.read', 'products.margin.read',
   'suppliers.read', 'suppliers.products.read', 'suppliers.cost.read', 'suppliers.commercial.read',
+  'inventory.read', 'inventory.availability.read', 'inventory.cost.read', 'inventory.valuation.read',
+  'inventory.movements.read', 'inventory.reports.read', 'inventory.reports.export',
 ] as const satisfies readonly PermissionKey[];
 
 export const defaults = {
@@ -55,6 +91,13 @@ export const defaults = {
       'products.history.read', 'products.promotion.manage',
       'suppliers.create', 'suppliers.update', 'suppliers.deactivate', 'suppliers.contacts.manage',
       'suppliers.products.manage', 'suppliers.cost.read', 'suppliers.commercial.read', 'suppliers.history.read',
+      'inventory.cost.read', 'inventory.valuation.read', 'inventory.initial_balance.create',
+      'inventory.exits.create', 'inventory.movements.reverse', 'inventory.locations.manage',
+      'inventory.locations.transfer', 'inventory.lots.manage', 'inventory.blocks.manage',
+      'inventory.counts.create', 'inventory.counts.review', 'inventory.counts.approve',
+      'inventory.adjustments.approve', 'inventory.transfers.create', 'inventory.transfers.approve',
+      'inventory.transfers.dispatch', 'inventory.transfers.receive', 'inventory.transfers.resolve',
+      'inventory.reports.read', 'inventory.reports.export',
     ])],
   },
   CASHIER: { name: 'Operador de caixa', permissions: cashier },
@@ -64,6 +107,7 @@ export const defaults = {
 
 export const ownerOnlyPermissions = new Set<PermissionKey>([
   'companies.update', 'companies.deactivate', 'roles.manage', 'permissions.assign',
+  'inventory.settings.manage',
 ]);
 
 export function operationalBaseline(kind: RoleKind): readonly PermissionKey[] | undefined {

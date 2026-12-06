@@ -1,4 +1,4 @@
-import type { INestApplication } from '@nestjs/common';
+import { ConsoleLogger, type INestApplication } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +7,18 @@ import type { TokensDto } from '../src/auth/auth.dto';
 import { hashPassword } from '../src/auth/password';
 import type { Session } from '../src/generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
+
+class AuthDiagnosticLogger extends ConsoleLogger {
+  override error(problem: unknown) {
+    if (!(problem instanceof Error)) return;
+    const code = 'code' in problem && typeof problem.code === 'string' && /^[A-Z0-9]{3,8}$/.test(problem.code)
+      ? problem.code : '-';
+    const symptom = /timeout|timed out/i.test(problem.message) ? 'timeout'
+      : /connection|pool/i.test(problem.message) ? 'connection' : 'other';
+    const stack = (problem.stack ?? '').split('\n').filter((line) => /^\s+at /.test(line)).slice(0, 10).join('\n');
+    process.stderr.write(`[auth-diagnostic] ${problem.constructor.name} code=${code} symptom=${symptom}\n${stack}\n`);
+  }
+}
 
 describe('Autenticação HTTP', () => {
   const testDatabase = process.env.AUTH_TEST_DATABASE_URL;
@@ -52,7 +64,8 @@ describe('Autenticação HTTP', () => {
     if (!testDatabase) sessions.clear();
     // Uma instância nova reinicia apenas o rate limiter, sem reiniciar o banco.
     await app?.close();
-    app = await createApplication(false);
+    const diagnostic = testDatabase && process.env.AUTH_TEST_DIAGNOSTICS === '1';
+    app = await createApplication(diagnostic ? new AuthDiagnosticLogger({ logLevels: ['error'] }) : false);
     if (testDatabase) db = app.get(PrismaService).database;
     await app.listen(0, '127.0.0.1');
     baseUrl = await app.getUrl();
@@ -121,6 +134,21 @@ describe('Autenticação HTTP', () => {
       ? await db.session.findUnique({ where: { refreshHash: hash } })
       : [...sessions.values()].find((session) => session.refreshHash === hash);
     expect(stored?.refreshHash).toBe(hash);
+  });
+
+  it.skipIf(!testDatabase)('cria sessões independentes em logins concorrentes no PostgreSQL', async () => {
+    const tokens = await Promise.all(Array.from({ length: 4 }, () => login()));
+    const hashes = tokens.map(({ refreshToken }) => createHash('sha256').update(refreshToken).digest('hex'));
+    expect(new Set(hashes).size).toBe(tokens.length);
+    const stored = await db.session.findMany({
+      where: { refreshHash: { in: hashes } },
+      select: { id: true, userId: true, refreshHash: true, revokedAt: true },
+    });
+    expect(stored).toHaveLength(tokens.length);
+    expect(stored.every((session) => session.userId === user.id && session.revokedAt === null)).toBe(true);
+    expect(new Set(stored.map((session) => session.id)).size).toBe(tokens.length);
+    const identities = await Promise.all(tokens.map(({ accessToken }) => request('me', undefined, accessToken)));
+    expect(identities.map(({ status }) => status)).toEqual(tokens.map(() => 200));
   });
 
   it('responde igualmente para conta inexistente e senha errada', async () => {

@@ -135,9 +135,15 @@ export class ProductsService {
       const item = await tx.product.findUnique({ where, select: {
         categoryId: true, subcategoryId: true, brandId: true, baseUnitId: true, sellingMode: true,
         defaultCost: true, defaultPrice: true,
-        _count: { select: { conversions: true, branches: true, history: true, identifiers: true, suppliers: true } },
+        trackStock: true, trackLots: true, trackExpiry: true,
+        _count: { select: { conversions: true, branches: true, history: true, identifiers: true, suppliers: true, stockPositions: true } },
       } });
       if (!item) throw new NotFoundException('Produto indisponível.');
+      if (item._count.stockPositions > 0 && (
+        (patch.trackStock !== undefined && patch.trackStock !== item.trackStock)
+        || (patch.trackLots !== undefined && patch.trackLots !== item.trackLots)
+        || (patch.trackExpiry !== undefined && patch.trackExpiry !== item.trackExpiry)
+      )) throw new ConflictException('O produto possui controle de estoque iniciado.');
       if (patch.baseUnitId && patch.baseUnitId !== item.baseUnitId && (
         item.defaultCost !== null || item.defaultPrice !== null || Object.values(item._count).some(Boolean)
       )) throw new ConflictException('A unidade base já possui referências comerciais.');

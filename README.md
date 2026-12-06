@@ -106,3 +106,7 @@ Consulte [gestão multiempresa](docs/multiempresa.md) para a modelagem, as rotas
 ## Etapa 05 — Produtos, Categorias e Fornecedores
 
 O [guia de produtos](docs/produtos.md) cobre classificação, categorias, marcas, unidades, preços, promoções e preparação fiscal. O [guia de importação](docs/importacao-produtos.md) detalha o modelo CSV e XLSX, a validação em duas fases e o teste de upgrade. O [guia de fornecedores](docs/fornecedores.md) descreve o cadastro, contatos, condições por filial e a comparação de fornecimento. Aplique a migração de fornecedores ao banco local somente após aprovação.
+
+## Etapa 06 — Controle de Estoque
+
+O [guia de estoque](docs/estoque.md) descreve saldos, movimentos, inventários, transferências, custos, endpoints e os resultados da validação em PostgreSQL 17.12.

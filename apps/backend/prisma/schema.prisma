@@ -24,6 +24,15 @@ model User {
   productImports ProductImport[]
   createdSuppliers Supplier[]
   supplierEvents SupplierHistory[]
+  stockOperations          StockOperation[]
+  stockAdjustments         StockAdjustment[]     @relation("StockAdjustmentActor")
+  stockAdjustmentsApproved StockAdjustment[]     @relation("StockAdjustmentApprover")
+  stockCounts              StockCount[]          @relation("StockCountActor")
+  stockCountsApproved      StockCount[]          @relation("StockCountApprover")
+  stockCountFirst          StockCountLine[]      @relation("StockCountFirst")
+  stockCountSecond         StockCountLine[]      @relation("StockCountSecond")
+  stockTransfers           StockTransfer[]       @relation("StockTransferActor")
+  stockTransfersApproved   StockTransfer[]       @relation("StockTransferApprover")
 }
 
 enum RoleKind {
@@ -56,6 +65,8 @@ model Company {
   products Product[]
   productImports ProductImport[]
   suppliers Supplier[]
+  stockPolicy     StockPolicy?
+  stockOperations StockOperation[]
 }
 
 model Branch {
@@ -76,6 +87,11 @@ model Branch {
   productOffers BranchProduct[]
   supplierRules SupplierBranch[]
   supplierEvents SupplierHistory[]
+  transferSources StockTransfer[]   @relation("BranchTransferSource")
+  transferTargets StockTransfer[]   @relation("BranchTransferTarget")
+  stockLocations  StockLocation[]
+  stockValuations StockValuation[]
+  stockCounts     StockCount[]
 
   @@id([companyId, id])
   @@unique([companyId, code])
@@ -220,6 +236,7 @@ model Category {
   updatedAt  DateTime   @updatedAt
   products   Product[]  @relation("ProductCategory")
   secondary  Product[]  @relation("ProductSubcategory")
+  stockCounts StockCount[]
 
   @@id([companyId, id])
   @@unique([companyId, code])
@@ -256,6 +273,7 @@ model MeasureUnit {
   commercial  ProductFiscal[]     @relation("FiscalCommercial")
   taxable     ProductFiscal[]     @relation("FiscalTaxable")
   supplierProducts SupplierProduct[]
+  stockMovements   StockMovement[]
 
   @@id([companyId, id])
   @@unique([companyId, code])
@@ -299,6 +317,11 @@ model Product {
   history        ProductPriceHistory[]
   suppliers      SupplierProduct[]
   supplierBaseUnits SupplierProduct[] @relation("SupplierProductBaseUnit")
+  stockPositions    StockPosition[]
+  stockValuations   StockValuation[]
+  stockLots         StockLot[]
+  stockCounts       StockCount[]
+  stockPolicy       StockProductPolicy?
 
   @@id([companyId, id])
   @@unique([companyId, internalCode])
@@ -489,6 +512,7 @@ model Supplier {
   commercial       SupplierCommercial?
   branches         SupplierBranch[]
   history          SupplierHistory[]
+  stockOperations   StockOperation[]
 
   @@id([companyId, id])
   @@unique([companyId, code])
@@ -610,4 +634,406 @@ model Session {
 
   @@index([userId])
   @@index([expiresAt])
+}
+
+enum StockLocationKind {
+  GENERAL
+  SALES
+  WAREHOUSE
+  COLD_STORAGE
+  PRODUCTION
+  CHECKING
+  QUARANTINE
+  RETURNS
+}
+
+enum StockNegativeMode {
+  STRICT
+  CONTROLLED
+  FLEXIBLE
+}
+
+enum StockMovementKind {
+  INITIAL_BALANCE
+  MANUAL_ENTRY
+  MANUAL_EXIT
+  ADJUSTMENT_IN
+  ADJUSTMENT_OUT
+  LOSS
+  DAMAGE
+  EXPIRED
+  INTERNAL_CONSUMPTION
+  TRANSFER_OUT
+  TRANSFER_IN
+  TRANSFER_RETURN
+  TRANSFER_LOSS
+  LOCATION_TRANSFER
+  REVERSAL
+  HOLD
+  RELEASE
+  TRANSFER_RELEASE
+  PURCHASE_RECEIPT
+  SALE
+  CUSTOMER_RETURN
+  SUPPLIER_RETURN
+  PRODUCTION_INPUT
+  PRODUCTION_OUTPUT
+}
+
+enum StockHoldKind {
+  RESERVED
+  BLOCKED
+  CHECKING
+}
+
+enum StockCountState {
+  DRAFT
+  COUNTING
+  REVIEW
+  APPROVAL
+  COMPLETED
+  CANCELLED
+}
+
+enum StockAdjustmentState {
+  PENDING
+  APPROVED
+  CANCELLED
+}
+
+enum StockTransferState {
+  DRAFT
+  REQUESTED
+  APPROVED
+  SEPARATING
+  IN_TRANSIT
+  PARTIAL
+  RECEIVED
+  DIVERGENT
+  COMPLETED
+  CANCELLED
+}
+
+model StockPolicy {
+  companyId            String            @id @db.Uuid
+  company              Company           @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  negativeMode         StockNegativeMode @default(STRICT)
+  expiryWarningDays    Int               @default(30)
+  separateApproval     Boolean           @default(false)
+  adjustmentApproval   Boolean           @default(true)
+  adjustmentAutoLimit  Decimal           @default(0) @db.Decimal(20, 6)
+  secondCountThreshold Decimal?          @db.Decimal(20, 6)
+  transferApproval     Boolean           @default(true)
+  updatedAt            DateTime          @updatedAt
+}
+
+model StockProductPolicy {
+  companyId     String  @db.Uuid
+  productId     String  @db.Uuid
+  product       Product @relation(fields: [companyId, productId], references: [companyId, id], onDelete: Restrict)
+  allowNegative Boolean @default(false)
+
+  @@id([companyId, productId])
+}
+
+model StockLocation {
+  companyId   String            @db.Uuid
+  branchId    String            @db.Uuid
+  id          String            @default(uuid()) @db.Uuid
+  branch      Branch            @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  code        String            @db.VarChar(40)
+  name        String            @db.VarChar(120)
+  description String?           @db.VarChar(500)
+  kind        StockLocationKind @default(GENERAL)
+  isDefault   Boolean           @default(false)
+  disabledAt  DateTime?         @db.Timestamptz(3)
+  lockedById  String?           @db.Uuid
+  lockedBy    StockCount?       @relation("StockCountLock", fields: [companyId, branchId, lockedById], references: [companyId, branchId, id], onDelete: Restrict)
+  positions   StockPosition[]
+  counts      StockCount[]      @relation("StockCountLocation")
+  createdAt   DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime          @updatedAt @db.Timestamptz(3)
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, code])
+}
+
+model StockLot {
+  companyId String          @db.Uuid
+  productId String          @db.Uuid
+  id        String          @default(uuid()) @db.Uuid
+  product   Product         @relation(fields: [companyId, productId], references: [companyId, id], onDelete: Restrict)
+  code      String          @db.VarChar(80)
+  madeOn    DateTime?       @db.Date
+  expiresOn DateTime?       @db.Date
+  source    String?         @db.VarChar(200)
+  createdAt DateTime        @default(now()) @db.Timestamptz(3)
+  positions StockPosition[]
+  counts    StockCount[]
+
+  @@id([companyId, productId, id])
+  @@unique([companyId, productId, code])
+  @@index([companyId, expiresOn])
+}
+
+model StockPosition {
+  companyId     String              @db.Uuid
+  branchId      String              @db.Uuid
+  id            String              @default(uuid()) @db.Uuid
+  productId     String              @db.Uuid
+  baseUnitId    String              @db.Uuid
+  product       Product             @relation(fields: [companyId, productId, baseUnitId], references: [companyId, id, baseUnitId], onDelete: Restrict, onUpdate: Restrict)
+  locationId    String              @db.Uuid
+  location      StockLocation       @relation(fields: [companyId, branchId, locationId], references: [companyId, branchId, id], onDelete: Restrict)
+  lotKey        String              @db.Uuid
+  lotId         String?             @db.Uuid
+  lot           StockLot?           @relation(fields: [companyId, productId, lotId], references: [companyId, productId, id], onDelete: Restrict)
+  free          Decimal             @default(0) @db.Decimal(20, 6)
+  reserved      Decimal             @default(0) @db.Decimal(20, 6)
+  blocked       Decimal             @default(0) @db.Decimal(20, 6)
+  checking      Decimal             @default(0) @db.Decimal(20, 6)
+  revision      Int                 @default(0)
+  movements     StockMovement[]
+  holds         StockHold[]
+  adjustments   StockAdjustment[]
+  countLines    StockCountLine[]
+  fromTransfers StockTransferItem[] @relation("StockTransferSource")
+  toTransfers   StockTransferItem[] @relation("StockTransferDestination")
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, productId, locationId, lotKey])
+  @@unique([companyId, branchId, id, productId, lotKey])
+  @@index([companyId, productId, lotId])
+}
+
+model StockValuation {
+  companyId String   @db.Uuid
+  branchId  String   @db.Uuid
+  productId String   @db.Uuid
+  branch    Branch   @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  product   Product  @relation(fields: [companyId, productId], references: [companyId, id], onDelete: Restrict)
+  quantity  Decimal  @default(0) @db.Decimal(20, 6)
+  average   Decimal? @db.Decimal(24, 8)
+  value     Decimal? @db.Decimal(36, 8)
+
+  @@id([companyId, branchId, productId])
+}
+
+model StockOperation {
+  companyId     String          @db.Uuid
+  id            String          @default(uuid()) @db.Uuid
+  company       Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  key           String          @db.VarChar(80)
+  fingerprint   String          @db.Char(64)
+  action        String          @db.VarChar(80)
+  actorId       String          @db.Uuid
+  actor         User            @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  supplierId    String?         @db.Uuid
+  supplier      Supplier?       @relation(fields: [companyId, supplierId], references: [companyId, id], onDelete: Restrict)
+  reference     String?         @db.VarChar(150)
+  originId      String?         @db.Uuid
+  justification String?         @db.VarChar(500)
+  result        Json?
+  input         Json?
+  createdAt     DateTime        @default(now()) @db.Timestamptz(3)
+  movements     StockMovement[]
+
+  @@id([companyId, id])
+  @@unique([companyId, key])
+}
+
+model StockMovement {
+  companyId      String             @db.Uuid
+  branchId       String             @db.Uuid
+  id             String             @default(uuid()) @db.Uuid
+  sequence       BigInt             @unique @default(autoincrement())
+  positionId     String             @db.Uuid
+  position       StockPosition      @relation(fields: [companyId, branchId, positionId], references: [companyId, branchId, id], onDelete: Restrict)
+  operationId    String             @db.Uuid
+  operation      StockOperation     @relation(fields: [companyId, operationId], references: [companyId, id], onDelete: Restrict)
+  unitId         String             @db.Uuid
+  unit           MeasureUnit        @relation(fields: [companyId, unitId], references: [companyId, id], onDelete: Restrict)
+  type           StockMovementKind
+  reason         String?            @db.VarChar(50)
+  quantity       Decimal            @db.Decimal(20, 6)
+  factor         Decimal            @db.Decimal(20, 6)
+  baseQuantity   Decimal            @db.Decimal(20, 6)
+  unitCost       Decimal?           @db.Decimal(24, 8)
+  totalValue     Decimal?           @db.Decimal(36, 8)
+  beforeAverage  Decimal?           @db.Decimal(24, 8)
+  afterAverage   Decimal?           @db.Decimal(24, 8)
+  beforeValue    Decimal?           @db.Decimal(36, 8)
+  afterValue     Decimal?           @db.Decimal(36, 8)
+  beforeBranch   Decimal            @db.Decimal(20, 6)
+  afterBranch    Decimal            @db.Decimal(20, 6)
+  deltaFree      Decimal            @default(0) @db.Decimal(20, 6)
+  deltaReserved  Decimal            @default(0) @db.Decimal(20, 6)
+  deltaBlocked   Decimal            @default(0) @db.Decimal(20, 6)
+  deltaChecking  Decimal            @default(0) @db.Decimal(20, 6)
+  deltaTransit   Decimal            @default(0) @db.Decimal(20, 6)
+  beforeBalance  Decimal            @db.Decimal(20, 6)
+  afterBalance   Decimal            @db.Decimal(20, 6)
+  revision       Int
+  transferItemId String?            @db.Uuid
+  transferItem   StockTransferItem? @relation(fields: [companyId, transferItemId], references: [companyId, id], onDelete: Restrict)
+  reversalOfId   String?            @db.Uuid
+  reversalOf     StockMovement?     @relation("StockReversal", fields: [companyId, branchId, reversalOfId], references: [companyId, branchId, id], onDelete: Restrict)
+  reversedBy     StockMovement?     @relation("StockReversal")
+  createdAt      DateTime           @default(now()) @db.Timestamptz(3)
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, positionId, revision])
+  @@unique([companyId, branchId, reversalOfId])
+  @@index([companyId, branchId, createdAt, id])
+  @@index([companyId, operationId])
+}
+
+model StockHold {
+  companyId  String        @db.Uuid
+  branchId   String        @db.Uuid
+  id         String        @default(uuid()) @db.Uuid
+  positionId String        @db.Uuid
+  position   StockPosition @relation(fields: [companyId, branchId, positionId], references: [companyId, branchId, id], onDelete: Restrict)
+  kind       StockHoldKind
+  original   Decimal       @db.Decimal(20, 6)
+  remaining  Decimal       @db.Decimal(20, 6)
+  createdAt  DateTime      @default(now()) @db.Timestamptz(3)
+
+  @@id([companyId, branchId, id])
+  @@index([companyId, branchId, positionId])
+}
+
+model StockAdjustment {
+  companyId     String               @db.Uuid
+  branchId      String               @db.Uuid
+  id            String               @default(uuid()) @db.Uuid
+  positionId    String               @db.Uuid
+  position      StockPosition        @relation(fields: [companyId, branchId, positionId], references: [companyId, branchId, id], onDelete: Restrict)
+  actorId       String               @db.Uuid
+  actor         User                 @relation("StockAdjustmentActor", fields: [actorId], references: [id], onDelete: Restrict)
+  approverId    String?              @db.Uuid
+  approver      User?                @relation("StockAdjustmentApprover", fields: [approverId], references: [id], onDelete: Restrict)
+  delta         Decimal              @db.Decimal(20, 6)
+  reason        String               @db.VarChar(80)
+  justification String               @db.VarChar(500)
+  state         StockAdjustmentState @default(PENDING)
+  createdAt     DateTime             @default(now()) @db.Timestamptz(3)
+  decidedAt     DateTime?            @db.Timestamptz(3)
+
+  @@id([companyId, branchId, id])
+  @@index([companyId, branchId, state, createdAt])
+}
+
+model StockCount {
+  companyId       String           @db.Uuid
+  branchId        String           @db.Uuid
+  id              String           @default(uuid()) @db.Uuid
+  branch          Branch           @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  locationId      String?          @db.Uuid
+  location        StockLocation?   @relation("StockCountLocation", fields: [companyId, branchId, locationId], references: [companyId, branchId, id], onDelete: Restrict)
+  lockedLocations StockLocation[]  @relation("StockCountLock")
+  productId       String?          @db.Uuid
+  product         Product?         @relation(fields: [companyId, productId], references: [companyId, id], onDelete: Restrict)
+  categoryId      String?          @db.Uuid
+  category        Category?        @relation(fields: [companyId, categoryId], references: [companyId, id], onDelete: Restrict)
+  lotId           String?          @db.Uuid
+  lot             StockLot?        @relation(fields: [companyId, productId, lotId], references: [companyId, productId, id], onDelete: Restrict)
+  actorId         String           @db.Uuid
+  actor           User             @relation("StockCountActor", fields: [actorId], references: [id], onDelete: Restrict)
+  approverId      String?          @db.Uuid
+  approver        User?            @relation("StockCountApprover", fields: [approverId], references: [id], onDelete: Restrict)
+  state           StockCountState  @default(DRAFT)
+  strictBlind     Boolean          @default(false)
+  counterIds      String[]         @default([]) @db.Uuid
+  blind           Boolean          @default(false)
+  lockLocation    Boolean          @default(false)
+  justification   String?          @db.VarChar(500)
+  startedAt       DateTime?        @db.Timestamptz(3)
+  closedAt        DateTime?        @db.Timestamptz(3)
+  createdAt       DateTime         @default(now()) @db.Timestamptz(3)
+  lines           StockCountLine[]
+
+  @@id([companyId, branchId, id])
+  @@index([companyId, branchId, state, strictBlind])
+  @@index([companyId, branchId, state, createdAt])
+}
+
+model StockCountLine {
+  companyId    String        @db.Uuid
+  branchId     String        @db.Uuid
+  countId      String        @db.Uuid
+  positionId   String        @db.Uuid
+  count        StockCount    @relation(fields: [companyId, branchId, countId], references: [companyId, branchId, id], onDelete: Restrict)
+  position     StockPosition @relation(fields: [companyId, branchId, positionId], references: [companyId, branchId, id], onDelete: Restrict)
+  reference    Decimal       @db.Decimal(20, 6)
+  revision     Int
+  referenceAt  DateTime      @db.Timestamptz(3)
+  first        Decimal?      @db.Decimal(20, 6)
+  firstBy      String?       @db.Uuid
+  firstActor   User?         @relation("StockCountFirst", fields: [firstBy], references: [id], onDelete: Restrict)
+  firstAt      DateTime?     @db.Timestamptz(3)
+  second       Decimal?      @db.Decimal(20, 6)
+  secondBy     String?       @db.Uuid
+  secondActor  User?         @relation("StockCountSecond", fields: [secondBy], references: [id], onDelete: Restrict)
+  secondAt     DateTime?     @db.Timestamptz(3)
+  appliedDelta Decimal?      @db.Decimal(20, 6)
+
+  @@id([companyId, branchId, countId, positionId])
+}
+
+model StockTransfer {
+  companyId      String @db.Uuid
+  id             String @default(uuid()) @db.Uuid
+  sourceBranchId String @db.Uuid
+
+  targetBranchId String              @db.Uuid
+  sourceBranch   Branch              @relation("BranchTransferSource", fields: [companyId, sourceBranchId], references: [companyId, id], onDelete: Restrict)
+  targetBranch   Branch              @relation("BranchTransferTarget", fields: [companyId, targetBranchId], references: [companyId, id], onDelete: Restrict)
+  number         BigInt
+  requestedAt    DateTime?           @db.Timestamptz(3)
+  receivedAt     DateTime?           @db.Timestamptz(3)
+  items          StockTransferItem[]
+  actorId        String              @db.Uuid
+  actor          User                @relation("StockTransferActor", fields: [actorId], references: [id], onDelete: Restrict)
+  approverId     String?             @db.Uuid
+  approver       User?               @relation("StockTransferApprover", fields: [approverId], references: [id], onDelete: Restrict)
+  state          StockTransferState  @default(DRAFT)
+  justification  String?             @db.VarChar(500)
+  createdAt      DateTime            @default(now()) @db.Timestamptz(3)
+  dispatchedAt   DateTime?           @db.Timestamptz(3)
+  closedAt       DateTime?           @db.Timestamptz(3)
+
+  @@id([companyId, id])
+  @@unique([companyId, number])
+  @@unique([companyId, id, sourceBranchId, targetBranchId])
+  @@index([companyId, sourceBranchId, state, createdAt])
+  @@index([companyId, targetBranchId, state, createdAt])
+}
+
+model StockTransferItem {
+  companyId      String          @db.Uuid
+  id             String          @default(uuid()) @db.Uuid
+  transferId     String          @db.Uuid
+  sourceBranchId String          @db.Uuid
+  targetBranchId String          @db.Uuid
+  transfer       StockTransfer   @relation(fields: [companyId, transferId, sourceBranchId, targetBranchId], references: [companyId, id, sourceBranchId, targetBranchId], onDelete: Restrict)
+  sourceId       String          @db.Uuid
+  targetId       String          @db.Uuid
+  productId      String          @db.Uuid
+  lotKey         String          @db.Uuid
+  source         StockPosition   @relation("StockTransferSource", fields: [companyId, sourceBranchId, sourceId, productId, lotKey], references: [companyId, branchId, id, productId, lotKey], onDelete: Restrict)
+  target         StockPosition   @relation("StockTransferDestination", fields: [companyId, targetBranchId, targetId, productId, lotKey], references: [companyId, branchId, id, productId, lotKey], onDelete: Restrict)
+  quantity       Decimal         @db.Decimal(20, 6)
+  sent           Decimal         @default(0) @db.Decimal(20, 6)
+  received       Decimal         @default(0) @db.Decimal(20, 6)
+  confirmed      Decimal         @default(0) @db.Decimal(20, 6)
+  returned       Decimal         @default(0) @db.Decimal(20, 6)
+  lost           Decimal         @default(0) @db.Decimal(20, 6)
+  cost           Decimal?        @db.Decimal(24, 8)
+  movements      StockMovement[]
+  divergent      Decimal         @default(0) @db.Decimal(20, 6)
+
+  @@id([companyId, id])
+  @@unique([companyId, transferId, sourceId, targetId])
+  @@index([companyId, targetBranchId, targetId])
 }

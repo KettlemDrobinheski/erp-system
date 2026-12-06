@@ -46,6 +46,14 @@ Na validação com Prisma 7.10.1 e `pg` 8.23.1 em PostgreSQL 17.12, duas consult
 
 A mitigação recomendada é selecionar apenas campos escalares nas operações transacionais afetadas e carregar as relações em consultas aguardadas sequencialmente quando a leitura precisar permanecer atômica. Em seguida, repetir a reprodução com `--trace-deprecation` e a suíte de integração antes de aprovar uma atualização compatível do adaptador e do driver.
 
+### Investigação do HTTP 500 no login
+
+O registro da falha original contém a asserção HTTP no primeiro login e a pilha do teste. A aplicação de teste usava o logger desativado, portanto o registro não identifica a exceção lançada no servidor. Com `AUTH_TEST_DIAGNOSTICS=1` e um banco descartável, o teste agora registra classe, código, categoria e frames da exceção do Nest, sem corpo da requisição, lançamentos Prisma completos ou credenciais.
+
+O login faz uma leitura escalar do usuário, verifica a senha com Argon2id e grava o hash de uma sessão nova em operações aguardadas. A rotação do refresh usa uma atualização condicional já coberta por um teste de concorrência. Cada instância de teste possui pool próprio do adaptador. O encerramento da aplicação desconecta o Prisma e encerra o pool. As suítes de integração usam bancos distintos para autenticação, produtos, fornecedores e estoque no PostgreSQL descartável. Os limites de conexão e consulta permanecem em dois segundos.
+
+A suíte isolada de autenticação e cinco repetições do caso original passaram. Um novo teste verifica quatro logins simultâneos, os hashes e os identificadores distintos no PostgreSQL e a validade das quatro sessões. Na rodada paralela com rastreamento, dois testes longos de transferência excederam o limite do Vitest, enquanto autenticação passou. A rodada final com quatro workers e sem outras suítes concorrendo passou com 99 testes, usando os mesmos timeouts. A pilha do aviso de depreciação foi capturada em `PgTransaction.performIO`. A ligação entre o aviso e o HTTP 500 não foi demonstrada, e a origem do erro original continua indeterminada. Sob carga, o diagnóstico deve capturar a classe, o código e a pilha sanitizada antes de atribuir uma reincidência ao banco, ao pool, ao driver ou ao Argon2id.
+
 Para pausar ou encerrar o ambiente, use respectivamente `docker compose --env-file apps/backend/.env stop` ou `docker compose --env-file apps/backend/.env down`. O volume nomeado `erp-system_postgres_data` guarda o diretório de dados entre inicializações. Use `up -d --wait` para retomar.
 
 ## pgAdmin no Windows
@@ -64,3 +72,7 @@ Na raiz, execute `corepack yarn lint`, `corepack yarn test` e `corepack yarn bui
 | Prisma Client ausente | Execute `db:generate` ou `corepack yarn build`. |
 | Falha no download do motor Prisma | Verifique o acesso a `binaries.prisma.sh` pela rede ou pelo proxy autorizado. |
 | Migração pendente | Verifique se a conexão aponta para o banco esperado e execute `db:migrate:deploy`. |
+
+## Etapa 06 — Controle de Estoque
+
+A migração `20261206000500_inventory` adiciona posições, locais, lotes, políticas, operações, movimentos, avaliações, retenções, ajustes, inventários e transferências. Chaves compostas reforçam a empresa e a filial. Triggers impedem edição de movimentos e atualização direta de posições. O catálogo de permissões sobe para 103 e as filiais existentes recebem uma localização padrão. A criação da localização é independente de saldo ou custo de abertura. [Guia de estoque](estoque.md)

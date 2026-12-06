@@ -80,6 +80,8 @@ export class ProvisionService {
       data: { ...input.headquarters, companyId, headquarters: true },
       select: { id: true },
     });
+    await tx.stockLocation.create({ data: { companyId, branchId: headquarters.id, code: 'PADRAO',
+      name: 'Localização padrão', isDefault: true }, select: { id: true } });
     const roles = await Promise.all(Object.entries(defaults).map(([kind, profile]) => tx.role.create({
       data: {
         companyId, kind: kind as RoleKind, name: profile.name,

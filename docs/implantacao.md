@@ -17,3 +17,5 @@ O ERP System deverá suportar duas modalidades de implantação. Ambas compartil
 - **Distribuição e atualizações.** Planejar instalador, gerenciamento de serviços, licenciamento, atualização de componentes, janela de manutenção, compatibilidade de versões e recuperação em caso de falha. A assinatura do Cloud e o licenciamento Desktop terão fluxos operacionais próprios.
 
 Esta decisão orienta as próximas etapas. Electron, instalador, licenciamento, sincronização e infraestrutura Cloud ficam fora da Etapa 05.
+
+O controle de estoque usa PostgreSQL nas duas modalidades. Em Desktop, contagens, expedições e conferências podem operar na rede local; dependem da disponibilidade do serviço e do banco locais. A rotina de backup e restauração deve contemplar movimentos, saldos e operações do estoque em conjunto. Em Cloud, as consultas e operações continuam delimitadas por empresa e filiais autorizadas. [Guia de estoque](estoque.md)

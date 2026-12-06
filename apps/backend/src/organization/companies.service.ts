@@ -81,6 +81,8 @@ export class CompaniesService {
   createBranch(context: TenantContext, input: BranchDto) {
     return this.authorization.write(context, 'branches.create', async (tx, { companyId, actor }) => {
       const branch = await tx.branch.create({ data: { ...input, companyId } });
+      await tx.stockLocation.create({ data: { companyId, branchId: branch.id, code: 'PADRAO',
+        name: 'Localização padrão', isDefault: true }, select: { id: true } });
       await audit(tx, {
         actorId: actor.user.id, companyId, branchId: branch.id, action: 'branch.created',
         entity: 'Branch', entityId: branch.id, changes: { headquarters: false },
@@ -107,6 +109,21 @@ export class CompaniesService {
       const branch = await tx.branch.findFirst({ where: { companyId, id, disabledAt: null } });
       if (!branch) throw new NotFoundException('Filial indisponível.');
       if (branch.headquarters) throw new ConflictException('A matriz é obrigatória para uma empresa ativa.');
+      const balance = await tx.stockPosition.findFirst({
+        where: { companyId, branchId: id, OR: [{ free: { not: 0 } }, { reserved: { gt: 0 } },
+          { blocked: { gt: 0 } }, { checking: { gt: 0 } }] }, select: { id: true },
+      });
+      const transfer = await tx.stockTransfer.findFirst({
+        where: { companyId, state: { notIn: ['COMPLETED', 'CANCELLED'] }, OR: [{ sourceBranchId: id }, { targetBranchId: id }] },
+        select: { id: true },
+      });
+      const adjustment = await tx.stockAdjustment.findFirst({
+        where: { companyId, branchId: id, state: 'PENDING' }, select: { id: true },
+      });
+      const count = await tx.stockCount.findFirst({
+        where: { companyId, branchId: id, state: { notIn: ['COMPLETED', 'CANCELLED'] } }, select: { id: true },
+      });
+      if (balance || transfer || adjustment || count) throw new ConflictException('A filial possui saldo ou operações de estoque pendentes.');
       await tx.branch.update({ where: { companyId_id: { companyId, id } }, data: { disabledAt: new Date() } });
       await audit(tx, {
         actorId: actor.user.id, companyId, branchId: id, action: 'branch.deactivated',
