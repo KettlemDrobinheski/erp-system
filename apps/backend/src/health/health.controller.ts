@@ -1,5 +1,5 @@
-import { Controller, Get, Inject } from '@nestjs/common';
-import { ApiOkResponse, ApiTags } from '@nestjs/swagger';
+import { Controller, Get, Inject, ServiceUnavailableException } from '@nestjs/common';
+import { ApiOkResponse, ApiServiceUnavailableResponse, ApiTags } from '@nestjs/swagger';
 import { HealthService } from './health.service';
 
 @ApiTags('Health')
@@ -18,5 +18,21 @@ export class HealthController {
   })
   check() {
     return this.healthService.getStatus();
+  }
+
+  @Get('ready')
+  @ApiOkResponse({
+    description: 'PostgreSQL disponível',
+    schema: { example: { status: 'ok', database: 'up' } },
+  })
+  @ApiServiceUnavailableResponse({
+    description: 'PostgreSQL indisponível',
+    schema: { example: { status: 'unavailable', database: 'down' } },
+  })
+  async readiness() {
+    if (!await this.healthService.isDatabaseAvailable()) {
+      throw new ServiceUnavailableException({ status: 'unavailable', database: 'down' });
+    }
+    return { status: 'ok', database: 'up' };
   }
 }

@@ -28,6 +28,6 @@ A API central será um monólito modular. Um único processo NestJS atende o ERP
 
 Cada empresa será um tenant. O contexto da empresa deverá ser estabelecido pelo servidor a partir da identidade autenticada e do vínculo autorizado. Um identificador enviado pelo cliente poderá indicar a empresa desejada, desde que o servidor valide o acesso a ela.
 
-As leituras, escritas, relatórios e tarefas em segundo plano referentes a uma empresa deverão usar esse contexto. Na etapa de PostgreSQL e Prisma, chaves e restrições deverão considerar o tenant para impedir referências entre empresas. A validação deverá incluir testes com dados de duas empresas, cobrindo tentativas de ler e alterar registros da outra empresa, inclusive quando o identificador do registro é conhecido.
+O plano usa um banco e um schema compartilhados. Nos módulos futuros, os registros de domínio pertencentes a uma empresa carregarão `companyId` obrigatório. Consultas, escritas, relatórios e tarefas em segundo plano deverão filtrar ou atribuir o campo a partir do contexto autorizado. Unicidade de negócio por empresa e chaves estrangeiras compostas que incluam `companyId` deverão proteger a integridade, inclusive quando alguém conhecer o identificador de outro registro.
 
-O módulo Health pertence à infraestrutura da aplicação e funciona sem contexto de empresa.
+Quando os primeiros modelos de domínio forem adicionados, os testes deverão usar dados de duas empresas e cobrir tentativas de leitura, alteração e referência cruzada. Na Etapa 2, a migração inicial registra o histórico do Prisma e o módulo Health pertence à infraestrutura, sem contexto de empresa. O [guia de persistência](persistencia.md) descreve a operação local.

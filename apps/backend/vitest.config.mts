@@ -4,6 +4,6 @@ export default defineConfig({
   test: {
     environment: 'node',
     pool: 'threads',
-    include: ['test/**/*.e2e.test.ts'],
+    include: ['test/**/*.test.ts'],
   },
 });

@@ -5,6 +5,7 @@ import { loadServerConfig } from './config/environment';
 async function bootstrap() {
   const { host, port } = loadServerConfig();
   const app = await createApplication();
+  app.enableShutdownHooks();
   await app.listen(port, host);
 }
 

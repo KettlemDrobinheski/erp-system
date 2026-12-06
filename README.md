@@ -7,10 +7,12 @@ Fundação da API central para gestão de pequenos comércios. O [planejamento d
 ```text
 apps/
   backend/
+    prisma/       # Schema e migrações do banco
     src/
       config/     # Leitura e validação das variáveis de ambiente
       health/     # Módulo de health check
-    test/         # Teste HTTP com Vitest
+      prisma/     # Integração do Prisma Client ao NestJS
+    test/         # Testes HTTP e de configuração com Vitest
   frontend/       # Workspace reservado ao ERP administrativo web
   pdv/            # Workspace reservado ao PDV desktop
 packages/
@@ -26,7 +28,7 @@ O manifesto da raiz identifica os workspaces. Cada workspace declara suas própr
 
 - Um **módulo** agrupa componentes. `AppModule` importa `HealthModule`, que registra o controller e o service.
 - Um **controller** mapeia uma requisição HTTP para um método. `HealthController` atende `GET /api/v1/health` e delega a consulta ao service.
-- Um **service** fornece comportamento que pode ser chamado pelo controller ou por outros componentes. `HealthService` devolve o estado da aplicação.
+- Um **service** fornece comportamento que pode ser chamado pelo controller ou por outros componentes. `HealthService` devolve o estado da aplicação e delega a consulta de prontidão ao `PrismaService`.
 
 O Nest cria o service e o entrega ao controller por meio do construtor. Esse mecanismo é a **injeção de dependências**. O decorator `@Inject(HealthService)` indica explicitamente qual serviço o Nest deve entregar.
 
@@ -34,22 +36,33 @@ A validação global transforma dados recebidos para classes DTO quando aplicáv
 
 ## Executar em desenvolvimento
 
-Use Node.js 22 a partir da versão 22.12, com Corepack disponível. Execute na raiz:
+Use Node.js 22 a partir da versão 22.12, Corepack e Docker Desktop com contêineres Linux. O back-end usa NestJS 11, TypeScript 5.9, Prisma ORM 7.10.1 e PostgreSQL 17.12. Execute na raiz do monorepo.
 
 ```powershell
 node --version
 corepack yarn --version
 corepack yarn install --immutable
+if (-not (Test-Path apps/backend/.env)) {
+  Copy-Item apps/backend/.env.example apps/backend/.env
+}
+```
+
+Na configuração inicial, preencha `POSTGRES_PASSWORD` em `apps/backend/.env` com uma senha exclusiva de desenvolvimento. Se já houver um `.env`, edite-o diretamente. Confira a porta escolhida antes de iniciar o Compose com `Get-NetTCPConnection -LocalPort 5433 -State Listen`. Se já estiver em uso, ajuste `POSTGRES_PORT`.
+
+```powershell
+docker compose --env-file apps/backend/.env up -d --wait
+corepack yarn workspace @erp-system/backend db:migrate:deploy
 corepack yarn start:dev
 ```
 
 O comando `start:dev` compila o projeto e inicia o servidor. Para aplicar alterações no código, encerre com `Ctrl+C` e execute o comando novamente.
 
-Para alterar host ou porta, copie `apps/backend/.env.example` para `apps/backend/.env` antes de iniciar. Os padrões são `127.0.0.1` e `3000`. Variáveis já definidas no processo têm precedência sobre o arquivo.
+Variáveis já definidas no processo têm precedência sobre o arquivo. Os padrões de `HOST` e `PORT` da API são `127.0.0.1` e `3000`. O arquivo `.env` é ignorado pelo Git.
 
 - Swagger UI em <http://127.0.0.1:3000/api/docs>. Abra **Health**, selecione **Try it out** e clique em **Execute**.
 - Contrato OpenAPI em JSON em <http://127.0.0.1:3000/api/docs-json>.
 - Health check em <http://127.0.0.1:3000/api/v1/health>, com resposta HTTP 200 e corpo `{"status":"ok"}`. Ele verifica se a API HTTP responde.
+- Prontidão em <http://127.0.0.1:3000/api/v1/health/ready>, com HTTP 200 e `{"status":"ok","database":"up"}` quando a consulta ao PostgreSQL funciona, ou HTTP 503 e `{"status":"unavailable","database":"down"}` quando falha.
 
 Para executar a versão compilada:
 
@@ -58,14 +71,18 @@ corepack yarn build
 corepack yarn start
 ```
 
+Para pausar o banco, use `docker compose --env-file apps/backend/.env stop`. Para encerrar o ambiente e manter os dados no volume, use `docker compose --env-file apps/backend/.env down`. Consulte o [guia de persistência](docs/persistencia.md) para trabalhar com variáveis, migrações, Prisma Studio e pgAdmin.
+
 ## Testar e diagnosticar
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:3000/api/v1/health
+Invoke-RestMethod http://127.0.0.1:3000/api/v1/health/ready
+corepack yarn lint
 corepack yarn test
 ```
 
-O primeiro comando testa manualmente o servidor em execução. O segundo verifica os tipos e executa o teste automatizado. O Vitest abre a aplicação em uma porta livre, confere o status e o JSON da resposta e encerra o servidor de teste.
+Os dois primeiros comandos consultam a API em execução. O lint verifica o código com ESLint. O comando de testes gera o Prisma Client, verifica os tipos em modo estrito e roda o Vitest. O teste HTTP abre a aplicação em uma porta livre, confere o status e o JSON da resposta e encerra o servidor de teste.
 
 | Sintoma | Como diagnosticar |
 | --- | --- |

@@ -8,3 +8,4 @@ coverage/
 .yarn/install-state.gz
 .yarn/cache/
 *.tsbuildinfo
+/apps/backend/src/generated/prisma/
