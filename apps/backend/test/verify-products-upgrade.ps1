@@ -171,7 +171,8 @@ SELECT jsonb_build_array(
 '@
   $supplierBefore = $supplierSnapshot | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
   Assert-Exit 'Falha ao capturar fornecedores e permissões anteriores.'
-  corepack yarn workspace @erp-system/backend db:migrate:deploy
+  Copy-Item -LiteralPath (Join-Path $migrationRoot '20261206000500_inventory') -Destination $legacy -Recurse
+  corepack yarn workspace @erp-system/backend exec prisma migrate deploy --config $config
   Assert-Exit 'Falha ao aplicar o estoque no banco descartável.'
   $supplierAfter = $supplierSnapshot | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
   Assert-Exit 'Falha ao conferir fornecedores e permissões após o estoque.'
@@ -187,9 +188,51 @@ SELECT jsonb_build_array(
   Assert-Exit 'Falha ao conferir a estrutura inicial do estoque.'
   if ($stockCounts -ne '103|0|0|1') { throw 'Estoque, permissões ou localização padrão divergentes.' }
 
+  @'
+BEGIN;
+INSERT INTO "StockPosition" ("companyId","branchId","id","productId","baseUnitId","locationId","lotKey")
+SELECT p."companyId", l."branchId", '00000000-0000-4000-8000-000000000021', p.id, p."baseUnitId", l.id,
+       '00000000-0000-0000-0000-000000000000'
+FROM "Product" p JOIN "StockLocation" l USING ("companyId") WHERE l."isDefault";
+INSERT INTO "StockOperation" ("companyId","id","key","fingerprint","action","actorId","result")
+VALUES ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000022','fixture-inventory',repeat('1',64),
+        'initial','00000000-0000-4000-8000-000000000001','{}');
+INSERT INTO "StockMovement" ("companyId","branchId","id","positionId","operationId","unitId","type","quantity","factor",
+  "baseQuantity","unitCost","totalValue","beforeValue","afterValue","afterAverage","beforeBranch","afterBranch","deltaFree",
+  "beforeBalance","afterBalance","revision")
+SELECT "companyId","branchId",'00000000-0000-4000-8000-000000000023',id,'00000000-0000-4000-8000-000000000022',
+       "baseUnitId",'INITIAL_BALANCE',7,1,7,4,28,0,28,4,0,7,7,0,7,1 FROM "StockPosition";
+INSERT INTO "StockValuation" ("companyId","branchId","productId","quantity","average","value")
+SELECT "companyId","branchId","productId",7,4,28 FROM "StockPosition";
+COMMIT;
+'@ | docker exec -i $container psql -X -q -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao preparar o estoque anterior à Etapa 07.'
+  $customerBaseline = @'
+SELECT jsonb_build_array(
+  (SELECT to_jsonb(p) FROM "StockPosition" p),
+  (SELECT to_jsonb(m) FROM "StockMovement" m),
+  (SELECT to_jsonb(v) FROM "StockValuation" v),
+  (SELECT to_jsonb(o) FROM "StockOperation" o),
+  (SELECT jsonb_agg(key ORDER BY key) FROM "Permission" WHERE key NOT LIKE 'customers.%')
+);
+'@
+  $beforeCustomers = $customerBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar a base da Etapa 06.'
+  corepack yarn workspace @erp-system/backend db:migrate:deploy
+  Assert-Exit 'Falha ao aplicar a Etapa 07 descartável.'
+  $afterCustomers = $customerBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar o estoque depois da Etapa 07.'
+  $afterCustomerRoles = $snapshot | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir os perfis personalizados.'
+  $countsAfter = 'SELECT (SELECT count(*) FROM "Permission"), (SELECT count(*) FROM "Customer"), (SELECT count(*) FROM "CustomerCreditProfile");' |
+    docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir a estrutura inicial de clientes.'
+  if ($beforeCustomers -cne $afterCustomers -or $stockRecords -cne $afterCustomerRoles -or $countsAfter -ne '136|0|0') {
+    throw 'A Etapa 07 alterou registros, permissões legadas ou criou cadastros indevidos.'
+  }
   corepack yarn workspace @erp-system/backend exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
   Assert-Exit 'Schema Prisma divergente após o upgrade.'
-  Write-Output 'Upgrade validado: organização, perfil personalizado, catálogo, fornecedor, preços, promoção, histórico e auditoria preservados, sem criar saldo ou movimento.'
+  Write-Output 'Upgrade validado: organização, perfil personalizado, catálogo, fornecedor e estoque preservados. 136 permissões, sem criar cliente ou perfil de crédito.'
 } finally {
   if ($started) { docker stop $container | Out-Null }
   $env:DATABASE_URL = $previousUrl

@@ -72,7 +72,7 @@ async function unzip(bytes: Buffer) {
   return files;
 }
 
-async function xlsx(bytes: Buffer): Promise<FileRow[]> {
+async function xlsx(bytes: Buffer, columns: number): Promise<FileRow[]> {
   const parts = await unzip(bytes);
   const workbook = parts.get('xl/workbook.xml');
   const relationships = parts.get('xl/_rels/workbook.xml.rels');
@@ -118,7 +118,7 @@ async function xlsx(bytes: Buffer): Promise<FileRow[]> {
     if (tag.local === 'row') {
       const line = Number(attr(tag, 'r') ?? lastLine + 1);
       if (row || !Number.isInteger(line) || line <= lastLine || line > 10_000) throw invalid();
-      row = { line, cells: Array<Cell>(headers.length).fill(empty) };
+      row = { line, cells: Array<Cell>(columns).fill(empty) };
       lastLine = line;
       lastColumn = -1;
     }
@@ -127,7 +127,7 @@ async function xlsx(bytes: Buffer): Promise<FileRow[]> {
       if (!row || cell || !ref || Number(ref[2]) !== row.line) throw invalid();
       const column = ref[1].charCodeAt(0) - 65;
       const kind = attr(tag, 't') ?? 'n';
-      if (column <= lastColumn || !['inlineStr', 's', 'str', 'n'].includes(kind)) throw invalid();
+      if (column >= columns || column <= lastColumn || !['inlineStr', 's', 'str', 'n'].includes(kind)) throw invalid();
       lastColumn = column;
       cell = { column, kind, value: '' };
     }
@@ -151,18 +151,18 @@ async function xlsx(bytes: Buffer): Promise<FileRow[]> {
   return rows;
 }
 
-export async function parseImport(name: string, bytes: Buffer) {
+export async function parseImport(name: string, bytes: Buffer, expectedHeaders: readonly string[] = headers) {
   try {
     if (!bytes.length || bytes.length > uploadLimit) throw invalid();
     let rows: FileRow[];
     if (/\.csv$/i.test(name)) {
       const records = parse(decode(bytes), { bom: true, skip_empty_lines: true, max_record_size: 16_384 }) as string[][];
       rows = records.map((record, i) => ({ line: i + 1, cells: record.map((value) => ({ value, text: true })) }));
-    } else if (/\.xlsx$/i.test(name)) rows = await xlsx(bytes);
+    } else if (/\.xlsx$/i.test(name)) rows = await xlsx(bytes, expectedHeaders.length);
     else throw invalid();
     const heading = rows.shift();
-    if (!heading || heading.cells.length !== headers.length
-      || !headers.every((header, index) => heading.cells[index]?.value.trim() === header)
+    if (!heading || heading.cells.length !== expectedHeaders.length
+      || !expectedHeaders.every((header, index) => heading.cells[index]?.value.trim() === header)
       || rows.length < 1 || rows.length > maxImportRows) throw invalid();
     return rows;
   } catch {

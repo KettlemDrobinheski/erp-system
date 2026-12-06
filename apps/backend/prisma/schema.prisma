@@ -9,6 +9,17 @@ datasource db {
 }
 
 model User {
+  customerEvidenceIssued CustomerEvidenceApproval[] @relation("CustomerEvidenceIssuer")
+  customerEvidenceOperators CustomerEvidenceApproval[] @relation("CustomerEvidenceOperator")
+  customersCreated Customer[] @relation("CustomerCreatedBy")
+  customerCreditRequested CustomerCreditProfile[] @relation("CustomerCreditRequester")
+  customerCreditDecided CustomerCreditProfile[] @relation("CustomerCreditDecider")
+  customerCreditBlocked CustomerCreditProfile[] @relation("CustomerCreditBlocker")
+  customerCreditUpdated CustomerCreditProfile[] @relation("CustomerCreditUpdater")
+  customerBuyersRegistered CustomerAuthorizedBuyer[] @relation("CustomerBuyerRegistrar")
+  customerBuyersRevoked CustomerAuthorizedBuyer[] @relation("CustomerBuyerRevoker")
+  customerPinBudgets CustomerPinBudget[]
+  customerImports CustomerImportBatch[]
   id           String    @id @default(uuid()) @db.Uuid
   email        String    @unique @db.VarChar(254)
   passwordHash String
@@ -45,6 +56,10 @@ enum RoleKind {
 }
 
 model Company {
+  customers Customer[]
+  customerClassifications CustomerClassification[]
+  customerCreditPolicy CustomerCreditPolicy?
+  customerPinBudgets CustomerPinBudget[]
   id         String       @id @default(uuid()) @db.Uuid
   legalName  String       @db.VarChar(160)
   tradeName  String       @db.VarChar(160)
@@ -70,6 +85,8 @@ model Company {
 }
 
 model Branch {
+  customerEvidenceApprovals CustomerEvidenceApproval[]
+  customerImports CustomerImportBatch[]
   companyId    String       @db.Uuid
   id           String       @default(uuid()) @db.Uuid
   company      Company      @relation(fields: [companyId], references: [id], onDelete: Restrict)
@@ -117,6 +134,7 @@ model Membership {
 }
 
 model Role {
+  customerCreditAuthority CustomerCreditAuthority?
   companyId   String           @db.Uuid
   id          String           @default(uuid()) @db.Uuid
   company     Company          @relation(fields: [companyId], references: [id], onDelete: Restrict)
@@ -1036,4 +1054,332 @@ model StockTransferItem {
   @@id([companyId, id])
   @@unique([companyId, transferId, sourceId, targetId])
   @@index([companyId, targetBranchId, targetId])
+}
+
+enum CustomerPerson {
+  INDIVIDUAL
+  COMPANY
+}
+
+enum CustomerStatus {
+  ACTIVE
+  INACTIVE
+  ARCHIVED
+}
+
+enum CustomerAddressType {
+  RESIDENTIAL
+  COMMERCIAL
+  DELIVERY
+  BILLING
+  OTHER
+}
+
+enum CustomerContactType {
+  PHONE
+  WHATSAPP
+  EMAIL
+}
+
+enum CustomerCreditState {
+  NOT_AUTHORIZED
+  PENDING_APPROVAL
+  AUTHORIZED
+  REJECTED
+  BLOCKED
+}
+
+enum CustomerDueMode {
+  DAYS
+  FIXED_DAY
+}
+
+enum CustomerIdentityMethod {
+  IN_PERSON
+  VERIFIED_CHANNEL
+}
+
+enum CustomerEvidence {
+  SIGNED_AUTHORIZATION
+  IN_PERSON_WITNESSED
+  VERIFIED_CHANNEL
+}
+
+enum CustomerImportStatus {
+  PENDING
+  CONFIRMED
+}
+
+model Customer {
+  evidenceApprovals CustomerEvidenceApproval[]
+  companyId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  number Int
+  person CustomerPerson
+  status CustomerStatus @default(ACTIVE)
+  securityRevision Int @default(0)
+  name String @db.VarChar(160)
+  alternateName String? @db.VarChar(160)
+  document String? @db.VarChar(14)
+  birthDate DateTime? @db.Date
+  stateRegistration String? @db.VarChar(32)
+  commercialContact String? @db.VarChar(120)
+  phone String? @db.VarChar(20)
+  whatsapp String? @db.VarChar(20)
+  email String? @db.VarChar(254)
+  notes String? @db.VarChar(500)
+  origin String @db.VarChar(32)
+  purpose String? @db.VarChar(120)
+  marketingAllowed Boolean @default(false)
+  marketingChangedAt DateTime? @db.Timestamptz(3)
+  classificationId String? @db.Uuid
+  classification CustomerClassification? @relation(fields: [companyId,classificationId], references: [companyId,id], onDelete: Restrict)
+  createdById String @db.Uuid
+  createdBy User @relation("CustomerCreatedBy",fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+  addresses CustomerAddress[]
+  contacts CustomerContact[]
+  credit CustomerCreditProfile?
+  buyers CustomerAuthorizedBuyer[]
+  credential CustomerPin?
+
+  @@id([companyId,id])
+  @@unique([companyId,number])
+  @@unique([companyId,document])
+  @@index([companyId,status,person,number])
+  @@index([companyId,classificationId])
+  @@index([companyId,phone])
+  @@index([companyId,whatsapp])
+  @@index([companyId,name])
+}
+
+model CustomerClassification {
+  companyId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  name String @db.VarChar(80)
+  key String @db.VarChar(100)
+  active Boolean @default(true)
+  customers Customer[]
+
+  @@id([companyId,id])
+  @@unique([companyId,key])
+}
+
+model CustomerAddress {
+  companyId String @db.Uuid
+  customerId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  customer Customer @relation(fields: [companyId,customerId], references: [companyId,id], onDelete: Restrict)
+  postalCode String? @db.VarChar(16)
+  street String @db.VarChar(160)
+  number String @db.VarChar(24)
+  complement String? @db.VarChar(100)
+  neighborhood String? @db.VarChar(100)
+  city String @db.VarChar(100)
+  state String @db.VarChar(80)
+  country String @db.Char(2)
+  type CustomerAddressType
+  primary Boolean @default(false)
+  active Boolean @default(true)
+
+  @@id([companyId,customerId,id])
+}
+
+model CustomerContact {
+  companyId String @db.Uuid
+  customerId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  customer Customer @relation(fields: [companyId,customerId], references: [companyId,id], onDelete: Restrict)
+  type CustomerContactType
+  value String @db.VarChar(254)
+  label String? @db.VarChar(80)
+  active Boolean @default(true)
+
+  @@id([companyId,customerId,id])
+  @@unique([companyId,customerId,type,value])
+  @@index([companyId,type,value])
+}
+
+model CustomerCreditPolicy {
+  companyId String @id @db.Uuid
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  enabled Boolean @default(false)
+  suggestedLimit Decimal @default(500) @db.Decimal(16,2)
+  termDays Int @default(30)
+  dueMode CustomerDueMode @default(DAYS)
+  dueDay Int?
+  blockOverdue Boolean @default(true)
+  allowExceptional Boolean @default(false)
+  requireManager Boolean @default(true)
+  allowBuyers Boolean @default(false)
+  requireIdentity Boolean @default(true)
+  allowPartial Boolean @default(false)
+  separateApproval Boolean @default(true)
+  revision Int @default(1)
+  authorities CustomerCreditAuthority[]
+  profiles CustomerCreditProfile[]
+}
+
+model CustomerCreditAuthority {
+  companyId String @db.Uuid
+  roleId String @db.Uuid
+  policy CustomerCreditPolicy @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  role Role @relation(fields: [companyId,roleId], references: [companyId,id], onDelete: Cascade)
+  maxLimit Decimal @db.Decimal(16,2)
+
+  @@id([companyId,roleId])
+}
+
+model CustomerCreditProfile {
+  companyId String @db.Uuid
+  customerId String @db.Uuid
+  customer Customer @relation(fields: [companyId,customerId], references: [companyId,id], onDelete: Restrict)
+  policy CustomerCreditPolicy @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  state CustomerCreditState @default(NOT_AUTHORIZED)
+  authorizedLimit Decimal? @db.Decimal(16,2)
+  termDays Int?
+  dueDay Int?
+  identityMethod CustomerIdentityMethod?
+  identityReference String? @db.VarChar(64)
+  approvalPolicyRevision Int?
+  requestedById String? @db.Uuid
+  requestedBy User? @relation("CustomerCreditRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+  requestedAt DateTime? @db.Timestamptz(3)
+  decidedById String? @db.Uuid
+  decidedBy User? @relation("CustomerCreditDecider", fields: [decidedById], references: [id], onDelete: Restrict)
+  decidedAt DateTime? @db.Timestamptz(3)
+  decisionReason String? @db.VarChar(250)
+  blockedById String? @db.Uuid
+  blockedBy User? @relation("CustomerCreditBlocker", fields: [blockedById], references: [id], onDelete: Restrict)
+  blockedAt DateTime? @db.Timestamptz(3)
+  blockedReason String? @db.VarChar(250)
+  updatedById String @db.Uuid
+  updatedBy User @relation("CustomerCreditUpdater", fields: [updatedById], references: [id], onDelete: Restrict)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  @@id([companyId,customerId])
+  @@index([companyId,state,customerId])
+}
+
+model CustomerAuthorizedBuyer {
+  companyId String @db.Uuid
+  customerId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  customer Customer @relation(fields: [companyId,customerId], references: [companyId,id], onDelete: Restrict)
+  name String @db.VarChar(160)
+  document String @db.Char(11)
+  birthDate DateTime @db.Date
+  contact String? @db.VarChar(20)
+  relationship String? @db.VarChar(80)
+  evidence CustomerEvidence
+  evidenceReference String @db.VarChar(64)
+  individualLimit Decimal? @db.Decimal(16,2)
+  expiresAt DateTime? @db.Timestamptz(3)
+  authorizedAt DateTime @default(now()) @db.Timestamptz(3)
+  registeredById String @db.Uuid
+  registeredBy User @relation("CustomerBuyerRegistrar", fields: [registeredById], references: [id], onDelete: Restrict)
+  revokedAt DateTime? @db.Timestamptz(3)
+  revokedById String? @db.Uuid
+  revokedBy User? @relation("CustomerBuyerRevoker", fields: [revokedById], references: [id], onDelete: Restrict)
+  revokedReason String? @db.VarChar(250)
+  credential CustomerBuyerPin?
+  evidenceApprovals CustomerEvidenceApproval[]
+
+  @@id([companyId,customerId,id])
+  @@index([companyId,customerId,expiresAt])
+}
+
+model CustomerPin {
+  companyId String @db.Uuid
+  customerId String @db.Uuid
+  customer Customer @relation(fields: [companyId,customerId], references: [companyId,id], onDelete: Restrict)
+  hash String @db.VarChar(255)
+  peppered Boolean @default(false)
+  failures Int @default(0)
+  lockedUntil DateTime? @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  @@id([companyId,customerId])
+}
+
+model CustomerBuyerPin {
+  companyId String @db.Uuid
+  customerId String @db.Uuid
+  buyerId String @db.Uuid
+  buyer CustomerAuthorizedBuyer @relation(fields: [companyId,customerId,buyerId], references: [companyId,customerId,id], onDelete: Restrict)
+  hash String @db.VarChar(255)
+  peppered Boolean @default(false)
+  failures Int @default(0)
+  lockedUntil DateTime? @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  @@id([companyId,customerId,buyerId])
+}
+
+model CustomerPinBudget {
+  companyId String @db.Uuid
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  actorId String @db.Uuid
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  purpose CustomerBudgetPurpose
+  window DateTime @db.Timestamptz(3)
+  attempts Int
+
+  @@id([companyId,actorId,purpose])
+}
+
+model CustomerImportBatch {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  branch Branch @relation(fields: [companyId,branchId], references: [companyId,id], onDelete: Restrict)
+  actorId String @db.Uuid
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  digest String @db.Char(64)
+  status CustomerImportStatus @default(PENDING)
+  result Json?
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt DateTime @db.Timestamptz(3)
+
+  @@id([companyId,id])
+  @@unique([companyId,branchId,actorId,digest])
+}
+
+enum CustomerBudgetPurpose {
+  PIN
+  SEARCH
+}
+
+enum CustomerEvidencePurpose {
+  PIN_HOLDER
+  PIN_BUYER
+  BUYER_ADD
+}
+
+model CustomerEvidenceApproval {
+  companyId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  branchId String @db.Uuid
+  branch Branch @relation(fields: [companyId,branchId], references: [companyId,id], onDelete: Restrict)
+  customerId String @db.Uuid
+  customer Customer @relation(fields: [companyId,customerId], references: [companyId,id], onDelete: Restrict)
+  buyerId String? @db.Uuid
+  buyer CustomerAuthorizedBuyer? @relation(fields: [companyId,customerId,buyerId], references: [companyId,customerId,id], onDelete: Restrict)
+  operatorId String @db.Uuid
+  operator User @relation("CustomerEvidenceOperator", fields: [operatorId], references: [id], onDelete: Restrict)
+  issuerId String @db.Uuid
+  issuer User @relation("CustomerEvidenceIssuer", fields: [issuerId], references: [id], onDelete: Restrict)
+  purpose CustomerEvidencePurpose
+  evidenceReference String @db.VarChar(64)
+  payloadDigest String? @db.Char(64)
+  holderRevision Int
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt DateTime @db.Timestamptz(3)
+  usedAt DateTime? @db.Timestamptz(3)
+
+  @@id([companyId,id])
+  @@index([companyId,customerId,expiresAt])
 }

@@ -44,8 +44,8 @@ const spreadsheetNs = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main
 const officeRelations = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const packageRelations = 'http://schemas.openxmlformats.org/package/2006/relationships';
 
-export function makeXlsx(records: (string | number)[][], formula = false) {
-  const rows = [[...headers], ...records].map((record, i) => {
+export function makeXlsx(records: (string | number)[][], formula = false, columns: readonly string[] = headers) {
+  const rows = [[...columns], ...records].map((record, i) => {
     const line = i + 1;
     const cells = record.map((value, j) => {
       const ref = String.fromCharCode(65 + j) + line;

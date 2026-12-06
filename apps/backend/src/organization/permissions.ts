@@ -52,12 +52,46 @@ export const permissions = [
   'inventory.settings.manage',
   'inventory.reports.read',
   'inventory.reports.export',
+  'customers.read',
+  'customers.personal.read',
+  'customers.search',
+  'customers.create',
+  'customers.quick.create',
+  'customers.update',
+  'customers.status.manage',
+  'customers.addresses.manage',
+  'customers.contacts.manage',
+  'customers.classifications.manage',
+  'customers.credit.status.read',
+  'customers.credit.read',
+  'customers.credit.request',
+  'customers.credit.approve',
+  'customers.credit.reject',
+  'customers.credit.limit.update',
+  'customers.credit.terms.update',
+  'customers.credit.block',
+  'customers.credit.unblock',
+  'customers.credit.revoke',
+  'customers.credit.policy.manage',
+  'customers.buyers.manage',
+  'customers.pin.manage',
+  'customers.pin.verify',
+  'customers.pin.revoke',
+  'customers.import',
+  'customers.export',
+  'customers.export.full',
+  'customers.history.read',
+  'customers.credit.history.read',
+  'customers.privacy.manage',
+  'customers.identity.manage',
+  'customers.evidence.approve',
 ] as const;
 
 export type PermissionKey = typeof permissions[number];
 
 const branchAccess = ['companies.read', 'branches.read'] as const;
 const cashier = [
+  'customers.read', 'customers.search', 'customers.quick.create', 'customers.credit.status.read',
   ...branchAccess, 'sales.create', 'cash.open', 'cash.close', 'cash.closing.read_own',
   'cash.closing.print', 'cash.closing.reprint', 'products.read', 'products.price.read',
   'inventory.availability.read',
@@ -71,6 +105,7 @@ const stock = [
   'inventory.counts.record', 'inventory.adjustments.request',
 ] as const satisfies readonly PermissionKey[];
 const finance = [
+  'customers.read', 'customers.search', 'customers.credit.status.read', 'customers.credit.read',
   ...branchAccess, 'finance.read', 'finance.manage', 'cash.closing.read_all', 'cash.closing.review',
   'cash.closing.approve', 'cash.closing.export', 'cash.reconciliation', 'reports.read', 'reports.export',
   'products.read', 'products.cost.read', 'products.price.read', 'products.margin.read',
@@ -84,6 +119,8 @@ export const defaults = {
   MANAGER: {
     name: 'Gerente',
     permissions: [...new Set<PermissionKey>([
+      'customers.create', 'customers.update', 'customers.status.manage', 'customers.addresses.manage',
+      'customers.contacts.manage', 'customers.classifications.manage', 'customers.credit.request',
       ...cashier, ...stock, 'sales.read', 'reports.read', 'cash.closing.read_all', 'cash.closing.review',
       'employees.read', 'employees.create', 'employees.update', 'employees.deactivate',
       'employees.assign_role', 'roles.read', 'permissions.read',
@@ -108,6 +145,7 @@ export const defaults = {
 export const ownerOnlyPermissions = new Set<PermissionKey>([
   'companies.update', 'companies.deactivate', 'roles.manage', 'permissions.assign',
   'inventory.settings.manage',
+  'customers.identity.manage', 'customers.evidence.approve',
 ]);
 
 export function operationalBaseline(kind: RoleKind): readonly PermissionKey[] | undefined {

@@ -110,3 +110,9 @@ O [guia de produtos](docs/produtos.md) cobre classificação, categorias, marcas
 ## Etapa 06 — Controle de Estoque
 
 O [guia de estoque](docs/estoque.md) descreve saldos, movimentos, inventários, transferências, custos, endpoints e os resultados da validação em PostgreSQL 17.12.
+
+## Etapa 07 — Clientes e segurança do crediário próprio
+
+O [guia de clientes](docs/clientes.md) cobre cadastro, privacidade, alçadas de crédito, compradores e PIN, além da importação cadastral. PDV, vendas, reservas de crédito, contas a receber e importação de dívidas permanecem no planejamento.
+
+A Etapa 07 está concluída no ambiente de desenvolvimento. A migração `20261206000600_customers_credit` foi aplicada somente ao `erp_dev` local. A [matriz de revisão](docs/clientes-revisao.md) registra a cobertura e as pendências de homologação.
