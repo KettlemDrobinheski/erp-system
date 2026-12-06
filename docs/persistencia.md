@@ -32,7 +32,7 @@ corepack yarn workspace @erp-system/backend db:studio
 
 `db:migrate:deploy` aplica os arquivos de migração pendentes. O PostgreSQL mantém o registro em `_prisma_migrations`. A migração inicial executa `SELECT 1` e estabelece um histórico versionado com o schema de domínio ainda vazio. Para criar futuras migrações depois de alterar o schema, use `corepack yarn workspace @erp-system/backend db:migrate:dev --name nome_da_alteracao` em um banco de desenvolvimento. Revise o SQL gerado antes de compartilhá-lo. Se houver um aviso de reset, cancele e investigue o desvio no histórico.
 
-O Prisma Studio é uma interface local de inspeção e edição. Abra o endereço exibido no terminal e encerre com `Ctrl+C`. Nesta etapa o schema da aplicação ainda não contém tabelas de negócio.
+O Prisma Studio é uma interface local de inspeção e edição. Abra o endereço exibido no terminal e encerre com `Ctrl+C`. A migração da Etapa 03 adiciona as tabelas `User` e `Session`, índices e a chave estrangeira entre elas. A migração inicial continua no histórico.
 
 Para pausar ou encerrar o ambiente, use respectivamente `docker compose --env-file apps/backend/.env stop` ou `docker compose --env-file apps/backend/.env down`. O volume nomeado `erp-system_postgres_data` guarda o diretório de dados entre inicializações. Use `up -d --wait` para retomar.
 

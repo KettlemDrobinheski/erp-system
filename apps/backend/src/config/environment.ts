@@ -29,6 +29,33 @@ export function loadDatabaseUrl() {
   return resolveDatabaseUrl(process.env);
 }
 
+export function loadAuthConfig() {
+  loadLocalEnvironment();
+  return resolveAuthConfig(process.env);
+}
+
+export function resolveAuthConfig(environment: NodeJS.ProcessEnv) {
+  const secret = environment.AUTH_JWT_SECRET;
+  if ((!secret && environment.NODE_ENV === 'production')
+    || (secret !== undefined && !/^[0-9a-fA-F]{64}$/.test(secret))) {
+    throw new Error('AUTH_JWT_SECRET deve conter 32 bytes aleatórios em hexadecimal.');
+  }
+  return {
+    jwtKey: secret ? Buffer.from(secret, 'hex') : undefined,
+    accessTtl: readAuthTtl(environment.AUTH_ACCESS_TTL_SECONDS, 'AUTH_ACCESS_TTL_SECONDS', 300, 30, 900),
+    sessionTtl: readAuthTtl(environment.AUTH_SESSION_TTL_SECONDS, 'AUTH_SESSION_TTL_SECONDS', 604800, 900, 2592000),
+  };
+}
+
+function readAuthTtl(raw: string | undefined, name: string, fallback: number, min: number, max: number) {
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || value < min || value > max) {
+    throw new Error(`${name} deve ser um inteiro entre ${min} e ${max}.`);
+  }
+  return value;
+}
+
 export function resolveDatabaseUrl(environment: NodeJS.ProcessEnv): string | undefined {
   const { DATABASE_URL, POSTGRES_PORT, POSTGRES_DB, POSTGRES_USER, POSTGRES_PASSWORD } = environment;
   if (DATABASE_URL) {

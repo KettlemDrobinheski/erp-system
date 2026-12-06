@@ -24,9 +24,13 @@ A API central será um monólito modular. Um único processo NestJS atende o ERP
 | Reports | Gerar consultas consolidadas e relatórios. |
 | Audit | Registrar ações relevantes com empresa, ator e data. |
 
+Na Etapa 03, `AppModule` importa `AuthModule`, que fornece login, renovação, logout e identificação do usuário. O guard de acesso valida a identidade e a sessão e expõe um principal para a futura camada de autorização. O [guia de autenticação](autenticacao.md) descreve o contrato e a operação.
+
 ## Isolamento por empresa
 
 Cada empresa será um tenant. O contexto da empresa deverá ser estabelecido pelo servidor a partir da identidade autenticada e do vínculo autorizado. Um identificador enviado pelo cliente poderá indicar a empresa desejada, desde que o servidor valide o acesso a ela.
+
+`User` tem identidade global. O vínculo futuro poderá ter uma chave composta por `userId` e `companyId`, com permissões associadas ao vínculo. As sessões guardam a identidade autenticada e os JWTs carregam apenas dados de autenticação. Rotas futuras de empresa deverão exigir a autorização do vínculo antes de consultar ou escrever dados do tenant.
 
 O plano usa um banco e um schema compartilhados. Nos módulos futuros, os registros de domínio pertencentes a uma empresa carregarão `companyId` obrigatório. Consultas, escritas, relatórios e tarefas em segundo plano deverão filtrar ou atribuir o campo a partir do contexto autorizado. Unicidade de negócio por empresa e chaves estrangeiras compostas que incluam `companyId` deverão proteger a integridade, inclusive quando alguém conhecer o identificador de outro registro.
 

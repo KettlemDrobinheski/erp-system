@@ -18,6 +18,7 @@ export async function createApplication(logger: ConsoleLogger | false = new Cons
   const swaggerConfig = new DocumentBuilder()
     .setTitle('ERP System API')
     .setVersion('1.0')
+    .addBearerAuth()
     .build();
 
   SwaggerModule.setup('api/docs', app, () => SwaggerModule.createDocument(app, swaggerConfig));

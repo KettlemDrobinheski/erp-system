@@ -1,4 +1,4 @@
-import { Injectable, type OnApplicationShutdown } from '@nestjs/common';
+import { Injectable, ServiceUnavailableException, type OnApplicationShutdown } from '@nestjs/common';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { loadDatabaseUrl } from '../config/environment';
 import { PrismaClient } from '../generated/prisma/client';
@@ -31,6 +31,13 @@ export class PrismaService implements OnApplicationShutdown {
     } catch {
       return false;
     }
+  }
+
+  get database(): PrismaClient {
+    if (!this.client) {
+      throw new ServiceUnavailableException('Banco de dados indisponível.');
+    }
+    return this.client;
   }
 
   async onApplicationShutdown(): Promise<void> {

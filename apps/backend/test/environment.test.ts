@@ -1,5 +1,26 @@
 import { describe, expect, it } from 'vitest';
-import { resolveDatabaseUrl } from '../src/config/environment';
+import { randomBytes } from 'node:crypto';
+import { resolveAuthConfig, resolveDatabaseUrl } from '../src/config/environment';
+
+describe('configuração de autenticação', () => {
+  it('permite health em desenvolvimento sem configurar uma chave JWT', () => {
+    expect(resolveAuthConfig({})).toEqual({ jwtKey: undefined, accessTtl: 300, sessionTtl: 604800 });
+  });
+
+  it('exige chave válida em produção e omite o valor recebido na falha', () => {
+    expect(() => resolveAuthConfig({ NODE_ENV: 'production' })).toThrow(/^AUTH_JWT_SECRET/);
+    expect(() => resolveAuthConfig({ AUTH_JWT_SECRET: 'valor-inválido' })).toThrow(
+      'AUTH_JWT_SECRET deve conter 32 bytes aleatórios em hexadecimal.',
+    );
+    const key = randomBytes(32);
+    expect(resolveAuthConfig({ AUTH_JWT_SECRET: key.toString('hex') }).jwtKey).toEqual(key);
+  });
+
+  it('rejeita durações inválidas', () => {
+    expect(() => resolveAuthConfig({ AUTH_ACCESS_TTL_SECONDS: '901' })).toThrow(/^AUTH_ACCESS_TTL_SECONDS/);
+    expect(() => resolveAuthConfig({ AUTH_SESSION_TTL_SECONDS: '8e5' })).toThrow(/^AUTH_SESSION_TTL_SECONDS/);
+  });
+});
 
 describe('configuração do PostgreSQL', () => {
   it('permite iniciar a API sem configuração de banco', () => {

@@ -10,6 +10,7 @@ apps/
     prisma/       # Schema e migrações do banco
     src/
       config/     # Leitura e validação das variáveis de ambiente
+      auth/       # Autenticação e gestão de sessões
       health/     # Módulo de health check
       prisma/     # Integração do Prisma Client ao NestJS
     test/         # Testes HTTP e de configuração com Vitest
@@ -47,7 +48,7 @@ if (-not (Test-Path apps/backend/.env)) {
 }
 ```
 
-Na configuração inicial, preencha `POSTGRES_PASSWORD` em `apps/backend/.env` com uma senha exclusiva de desenvolvimento. Se já houver um `.env`, edite-o diretamente. Confira a porta escolhida antes de iniciar o Compose com `Get-NetTCPConnection -LocalPort 5433 -State Listen`. Se já estiver em uso, ajuste `POSTGRES_PORT`.
+Na configuração inicial, preencha `POSTGRES_PASSWORD` em `apps/backend/.env` com uma senha exclusiva de desenvolvimento. Se já houver um `.env`, edite-o diretamente. Confira a porta escolhida antes de iniciar o Compose com `Get-NetTCPConnection -LocalPort 5433 -State Listen`. Se já estiver em uso, ajuste `POSTGRES_PORT`. Para ativar os endpoints de autenticação, configure a chave JWT e crie a primeira conta conforme o [guia de autenticação](docs/autenticacao.md).
 
 ```powershell
 docker compose --env-file apps/backend/.env up -d --wait
