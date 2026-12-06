@@ -1,0 +1,10 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+.pnp.*
+.yarn/install-state.gz
+.yarn/cache/
+*.tsbuildinfo
