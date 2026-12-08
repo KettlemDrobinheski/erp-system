@@ -11,6 +11,7 @@ import type { RevisionDto } from './sales.dto';
 import type { PageQuery } from '../products/dto';
 import { PosStockService } from './stock.service';
 import { cashMovement, guardBlind } from './cash-book';
+import { FinancialPosProjector } from '../financial/pos-projector';
 
 const zero = new Decimal(0);
 export const validPayments = ['INTERNAL', 'MANUAL_CONFIRMED'] as const;
@@ -35,7 +36,8 @@ export function paymentView(row: PosPayment, cost: boolean) {
 @Injectable()
 export class PosPaymentsService {
   constructor(@Inject(PosScope) private readonly scope: PosScope, @Inject(PosSalesService) private readonly sales: PosSalesService,
-    @Inject(PosStockService) private readonly stock: PosStockService, @Inject(PosCreditService) private readonly credit: PosCreditService) {}
+    @Inject(PosStockService) private readonly stock: PosStockService, @Inject(PosCreditService) private readonly credit: PosCreditService,
+    @Inject(FinancialPosProjector) private readonly financial: FinancialPosProjector) {}
 
   async getPolicy(ctx: PosContext) {
     await this.scope.activeBranch(this.scope.db, ctx);
@@ -106,12 +108,16 @@ export class PosPaymentsService {
 
   prepare(ctx: PosContext, id: string, input: RevisionDto, key?: string) {
     return this.scope.write(ctx, 'pos.payments.record', key, 'sale.prepare', { id, ...input }, async (db, current) => {
+      await this.scope.lockSale(db, current, id);
       const sale = await getSale(db, current, id);
       await saleOperator(db, current, sale);
       if (sale.state !== 'DRAFT' || sale.revision !== input.revision) throw new ConflictException('Revisão indisponível.');
       const expired = await db.posSale.findMany({ where: { ...scopeKey(current), state: 'PAYMENT_PENDING', preparedUntil: { lte: new Date() } },
         take: 4, orderBy: { preparedUntil: 'asc' } });
-      for (const item of expired) await this.expire(db, current, item);
+      for (const item of expired) {
+        await this.scope.lockSale(db, current, item.id);
+        await this.expire(db, current, item);
+      }
       await this.sales.assertCommercial(db, current, sale);
       const items = await this.sales.verifyPrices(db, current, sale);
       await this.stock.reserve(db, current, id, items);
@@ -119,7 +125,7 @@ export class PosPaymentsService {
       await db.posSale.update({ where: localKey(current, id), data: { state: 'PAYMENT_PENDING', preparedUntil } });
       await posAudit(db, current, 'PosSale', id, 'sale.prepared', { revision: sale.revision, total: sale.total.toFixed(2) });
       return { id, state: 'PAYMENT_PENDING', preparedUntil: preparedUntil.toISOString() };
-    });
+    }, 'stock');
   }
 
   async list(ctx: PosContext, id: string) {
@@ -233,6 +239,7 @@ export class PosPaymentsService {
 
   finalize(ctx: PosContext, id: string, input: RevisionDto, key?: string) {
     return this.scope.write(ctx, 'pos.sales.complete', key, 'sale.completed', { id, ...input }, async (db, current) => {
+      await this.scope.lockSale(db, current, id);
       const sale = await getSale(db, current, id);
       await saleOperator(db, current, sale);
       this.ready(sale);
@@ -245,14 +252,18 @@ export class PosPaymentsService {
       if (!payments.reduce((sum, row) => sum.plus(row.amount), credit ?? zero).eq(sale.total)) {
         throw new ConflictException('Pagamentos não totalizam a venda.');
       }
-      await this.stock.consume(db, current, id, await this.items(db, current, id));
+      const items = await this.items(db, current, id);
+      const issuedCosts = await this.stock.consume(db, current, id, items);
       const cash = payments.filter((payment) => payment.kind === 'CASH').reduce((sum, payment) => sum.plus(payment.amount), zero);
       if (cash.gt(0)) await cashMovement(db, current, { sessionId: sale.sessionId, originId: sale.id, kind: 'SALE', amount: cash, reason: 'Venda concluída' });
       const row = await db.posSale.update({ where: localKey(current, id), data: { state: 'COMPLETED', completedAt: new Date(), preparedUntil: null,
         approvedRevision: null, approvedById: null, approvalUntil: null } });
+      await this.financial.sale(db, row, actor(current), false, {
+        payments, issuedCosts, untracked: items.some((item) => !item.tracked),
+      });
       await posAudit(db, current, 'PosSale', id, 'sale.completed', { revision: row.revision, total: row.total.toFixed(2) });
       return saleView(row);
-    });
+    }, 'stock');
   }
 
   recover(ctx: PosContext, id: string, input: ReasonDto, key?: string) {

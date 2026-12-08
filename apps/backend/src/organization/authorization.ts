@@ -37,20 +37,41 @@ export class AuthorizationService {
     actor: AuthPrincipal, companyId: string, permission: PermissionKey, branchId?: string,
     db: Prisma.TransactionClient = this.prisma.database,
   ): Promise<TenantContext> {
-    const member = await db.membership.findFirst({
-      where: { companyId, userId: actor.user.id, disabledAt: null, company: { disabledAt: null }, user: { disabledAt: null } },
-      select: {
-        id: true,
-        roles: { select: { role: { select: { kind: true, permissions: { select: { permissionKey: true } } } } } },
-        branches: { where: { branch: { disabledAt: null } }, select: { branchId: true } },
-      },
-    });
+    return this.resolve(db, actor, companyId, permission, branchId, false);
+  }
+
+  private async resolve(db: Prisma.TransactionClient, actor: AuthPrincipal, companyId: string,
+    permission: PermissionKey, branchId: string | undefined, recheckSession: boolean): Promise<TenantContext> {
+    const [member] = await db.$queryRaw<{
+      id: string; owner: boolean; keys: string[]; branchIds: string[]; sessionValid: boolean;
+    }[]>`
+      SELECT m.id, access.owner, access.keys, CASE WHEN ${recheckSession} THEN EXISTS (
+        SELECT 1 FROM "Session" s WHERE s.id = ${actor.sessionId}::uuid AND s."userId" = m."userId"
+          AND s."expiresAt" > ${new Date()} AND s."revokedAt" IS NULL
+      ) ELSE true END AS "sessionValid", ARRAY(
+        SELECT mb."branchId"::text FROM "MemberBranch" mb
+        JOIN "Branch" b ON (b."companyId", b.id) = (mb."companyId", mb."branchId")
+        WHERE (mb."companyId", mb."membershipId") = (m."companyId", m.id) AND b."disabledAt" IS NULL
+      ) AS "branchIds"
+      FROM "Membership" m
+      JOIN "Company" c ON c.id = m."companyId" AND c."disabledAt" IS NULL
+      JOIN "User" u ON u.id = m."userId" AND u."disabledAt" IS NULL
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(bool_or(r.kind = 'OWNER'), false) AS owner,
+          COALESCE(array_agg(DISTINCT rp."permissionKey"::text)
+            FILTER (WHERE rp."permissionKey" IS NOT NULL), ARRAY[]::text[]) AS keys
+        FROM "MemberRole" mr
+        JOIN "Role" r ON (r."companyId", r.id) = (mr."companyId", mr."roleId")
+        LEFT JOIN "RolePermission" rp ON (rp."companyId", rp."roleId") = (r."companyId", r.id)
+        WHERE (mr."companyId", mr."membershipId") = (m."companyId", m.id)
+      ) access
+      WHERE m."companyId" = ${companyId}::uuid AND m."userId" = ${actor.user.id}::uuid AND m."disabledAt" IS NULL
+    `;
+    if (recheckSession && !member) await this.checkSession(db, actor);
+    if (member && !member.sessionValid) throw new UnauthorizedException('Sessão inválida.');
     if (!member) throw new ForbiddenException('Acesso negado.');
-    const owner = member.roles.some(({ role }) => role.kind === 'OWNER');
-    const effective = new Set<string>(owner
-      ? permissions
-      : member.roles.flatMap(({ role }) => role.permissions.map(({ permissionKey }) => permissionKey)));
-    const branchIds = member.branches.map(({ branchId: id }) => id);
+    const { owner, branchIds } = member;
+    const effective = new Set<string>(owner ? permissions : member.keys);
     if (!effective.has(permission) || (!owner && ownerOnlyPermissions.has(permission))
       || (!owner && branchIds.length === 0) || (branchId && !owner && !branchIds.includes(branchId))) {
       throw new ForbiddenException('Acesso negado.');
@@ -67,14 +88,18 @@ export class AuthorizationService {
     const requestedAt = performance.now();
     return measurePos('db.transaction', () => this.prisma.database.$transaction(async (tx) => {
       recordPosTiming('db.transaction.entry', performance.now() - requestedAt);
+      // A fila consultiva impede que novos leitores prolonguem a espera de um escritor
+      // exclusivo na linha da empresa quando há operações de venda em vários processos.
+      const admission = 'erp.company.write:' + requested.companyId;
+      await measurePos('db.company-admission', () => companyLock === 'shared'
+        ? tx.$queryRaw`SELECT pg_advisory_xact_lock_shared(hashtextextended(${admission}, 0))::text`
+        : tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${admission}, 0))::text`);
       // Todos os escritores empresariais usam a mesma linha antes de ler permissões e alterar vínculos.
       await measurePos('db.company-lock.statement', () => companyLock === 'shared'
         ? tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${requested.companyId}::uuid FOR SHARE`
         : tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${requested.companyId}::uuid FOR UPDATE`);
-      const context = await measurePos('db.session-permissions', async () => {
-        await this.checkSession(tx, requested.actor);
-        return this.authorize(requested.actor, requested.companyId, permission, branchId, tx);
-      });
+      const context = await measurePos('db.session-permissions', () =>
+        this.resolve(tx, requested.actor, requested.companyId, permission, branchId, true));
       return operation(tx, context);
     }, { isolationLevel: 'ReadCommitted' }));
   }

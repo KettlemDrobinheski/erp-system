@@ -14,6 +14,7 @@ export interface PosContext { tenant: TenantContext; branchId: string }
 interface WriteLane { tail: Promise<unknown>; pending: number }
 interface CompanyWrites { pending: number; lanes: Map<number, WriteLane> }
 type PaymentSale = Pick<PosSale, 'id' | 'sessionId' | 'operatorId' | 'state' | 'preparedUntil' | 'total'>;
+type SharedWrite = { resource: 'sequence' } | { resource: 'stock' } | { resource: 'payment'; saleId: string };
 export const CurrentPos = createParamDecorator((_: unknown, context: ExecutionContext): PosContext => {
   const request = context.switchToHttp().getRequest<{ tenant: TenantContext; params: { branchId: string } }>();
   return { tenant: request.tenant, branchId: request.params.branchId.toLowerCase() };
@@ -42,34 +43,38 @@ export class PosScope implements BeforeApplicationShutdown {
   }
 
   write<T extends Prisma.InputJsonObject>(ctx: PosContext, permission: PermissionKey, key: string | undefined, action: string,
-    payload: object, execute: (db: Db, current: PosContext) => Promise<T>): Promise<T> {
-    return this.runWrite(ctx, permission, key, action, payload, execute);
+    payload: object, execute: (db: Db, current: PosContext) => Promise<T>, resource?: 'sequence' | 'stock'): Promise<T> {
+    return this.runWrite(ctx, permission, key, action, payload, execute, resource && { resource });
+  }
+
+  async lockSale(db: Db, ctx: PosContext, saleId: string) {
+    const [sale] = await measurePos('pos.sale.row-lock', () => db.$queryRaw<PaymentSale[]>`
+      SELECT id, "sessionId", "operatorId", state::text, "preparedUntil", total
+      FROM "PosSale" WHERE "companyId" = ${ctx.tenant.companyId}::uuid
+        AND "branchId" = ${ctx.branchId}::uuid AND id = ${saleId}::uuid FOR UPDATE`);
+    if (!sale) throw new NotFoundException('Venda indisponível.');
+    return sale;
   }
 
   recordPayment<T extends Prisma.InputJsonObject>(ctx: PosContext, saleId: string, key: string | undefined,
     payment: object, execute: (db: Db, current: PosContext, sale: PaymentSale) => Promise<T>): Promise<T> {
-    return this.runWrite(ctx, 'pos.payments.record', key, 'payment.record', { ...payment, id: saleId }, async (db, current) => {
-      const [sale] = await measurePos('pos.payment.sale-lock', () => db.$queryRaw<PaymentSale[]>`
-        SELECT id, "sessionId", "operatorId", state::text, "preparedUntil", total
-        FROM "PosSale" WHERE "companyId" = ${current.tenant.companyId}::uuid
-          AND "branchId" = ${current.branchId}::uuid AND id = ${saleId}::uuid FOR UPDATE`);
-      if (!sale) throw new NotFoundException('Venda indisponível.');
-      return execute(db, current, sale);
-    }, saleId);
+    return this.runWrite(ctx, 'pos.payments.record', key, 'payment.record', { ...payment, id: saleId },
+      async (db, current) => execute(db, current, await this.lockSale(db, current, saleId)), { resource: 'payment', saleId });
   }
 
   private runWrite<T extends Prisma.InputJsonObject>(ctx: PosContext, permission: PermissionKey, key: string | undefined, action: string,
-    payload: object, execute: (db: Db, current: PosContext) => Promise<T>, paymentSaleId?: string): Promise<T> {
+    payload: object, execute: (db: Db, current: PosContext) => Promise<T>, shared?: SharedWrite): Promise<T> {
     if (!key || !/^[A-Za-z0-9_.-]{8,80}$/.test(key)) throw new BadRequestException('Informe Idempotency-Key válida.');
     const fingerprint = createHash('sha256').update(JSON.stringify(canonical({ action, branchId: ctx.branchId, payload }))).digest('hex');
-    const lane = paymentSaleId ? Number.parseInt(paymentSaleId[0], 16) % 4 : -1;
+    const lane = shared?.resource === 'payment' ? Number.parseInt(shared.saleId[0], 16) % 4
+      : shared?.resource === 'stock' ? -2 : shared?.resource === 'sequence' ? -3 : -1;
     return this.enqueueWrite(ctx.tenant.companyId, lane, () => this.auth.write(ctx.tenant, permission, async (db, tenant) => {
       const current = { ...ctx, tenant };
       await this.activeBranch(db, current);
-      if (paymentSaleId) {
+      if (shared) {
         // The command key is company-wide, even when it refers to another sale.
         const commandKey = 'erp.pos.command:' + tenant.companyId + ':' + key;
-        await measurePos('pos.payment.command-lock', () =>
+        await measurePos('pos.command-lock', () =>
           db.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${commandKey}, 0))::text`);
       }
       const where = { companyId_key: { companyId: tenant.companyId, key } };
@@ -84,15 +89,22 @@ export class PosScope implements BeforeApplicationShutdown {
         }
         return record.result as unknown as T;
       }
+      if (shared && shared.resource !== 'payment') {
+        // A sequência é por filial. Baixa e reserva compartilham estoque e crédito na empresa.
+        const resource = shared.resource === 'stock' ? tenant.companyId : tenant.companyId + ':' + current.branchId;
+        const lockKey = 'erp.pos.' + shared.resource + ':' + resource;
+        await measurePos('pos.' + shared.resource + '.lock', () =>
+          db.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))::text`);
+      }
       const result = await measurePos('pos.' + action, () => execute(db, current));
       await db.posCommand.create({ data: { ...where.companyId_key, branchId: current.branchId, actorId: tenant.actor.user.id, fingerprint, result } });
       return result;
-    }, ctx.branchId, paymentSaleId ? 'shared' : 'exclusive'));
+    }, ctx.branchId, shared ? 'shared' : 'exclusive'));
   }
 
   private async enqueueWrite<T>(companyId: string, laneId: number, operation: () => Promise<T>): Promise<T> {
-    // One lane for legacy writes and up to four for payments, all sharing the
-    // company admission budget. PostgreSQL coordinates across lanes/processes.
+    // Operações independentes usam filas locais separadas e o mesmo limite por empresa.
+    // PostgreSQL mantém a ordenação entre processos.
     const unavailable = () => new PosOverloadedException();
     const queue = this.writes.get(companyId) ?? { lanes: new Map<number, WriteLane>(), pending: 0 };
     if (this.stopping || queue.pending >= 64) throw unavailable();
@@ -114,7 +126,8 @@ export class PosScope implements BeforeApplicationShutdown {
       clearTimeout(timer);
       if (this.stopping || performance.now() >= deadline) throw unavailable();
       recordPosTiming('pos.queue.wait', performance.now() - queuedAt);
-      recordPosTiming(laneId < 0 ? 'pos.queue.exclusive.wait' : 'pos.queue.payment.wait', performance.now() - queuedAt);
+      const resource = laneId === -1 ? 'exclusive' : laneId === -2 ? 'stock' : laneId === -3 ? 'sequence' : 'payment';
+      recordPosTiming('pos.queue.' + resource + '.wait', performance.now() - queuedAt);
       return operation();
     }).finally(() => {
       queue.pending--;

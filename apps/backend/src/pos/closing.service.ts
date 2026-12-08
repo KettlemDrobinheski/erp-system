@@ -8,10 +8,12 @@ import type { CashValueDto, CorrectCashDto, CountDto, ReviewDto, WithdrawalDto }
 import type { ReasonDto } from './dto';
 
 import { cashMovement, closingKey, expectedCash, outflow } from './cash-book';
+import { FinancialPosProjector } from '../financial/pos-projector';
 
 @Injectable()
 export class PosClosingService {
-  constructor(@Inject(PosScope) private readonly scope: PosScope, @Inject(PosSalesService) private readonly sales: PosSalesService) {}
+  constructor(@Inject(PosScope) private readonly scope: PosScope, @Inject(PosSalesService) private readonly sales: PosSalesService,
+    @Inject(FinancialPosProjector) private readonly financial: FinancialPosProjector) {}
 
   movement(ctx: PosContext, id: string, input: CashValueDto | CorrectCashDto, key?: string) {
     const correction = 'direction' in input;
@@ -23,8 +25,9 @@ export class PosClosingService {
       const kind = !correction ? 'SUPPLY' : input.direction === 'IN' ? 'CORRECTION_IN' : 'CORRECTION_OUT';
       if (outflow.includes(kind) && amount.gt(await expectedCash(db, current, id))) throw new ConflictException('Saldo físico insuficiente.');
       const record = await cashMovement(db, current, { sessionId: id, originId: randomUUID(), kind, amount, reason: input.reason });
+      await this.financial.movement(db, record);
       await posAudit(db, current, 'PosSession', id, 'cash.movement', { movementId: record.id, kind, value: amount.toFixed(2), reason: input.reason });
-      return record;
+      return { id: record.id };
     });
   }
 
@@ -52,8 +55,9 @@ export class PosClosingService {
           throw new ForbiddenException('Sangria fora da alçada de aprovação.');
         }
         if (row.amount.gt(await expectedCash(db, current, row.sessionId))) throw new ConflictException('Saldo físico insuficiente.');
-        await cashMovement(db, current, { sessionId: row.sessionId, originId: id, kind: 'WITHDRAWAL', amount: row.amount,
+        const movement = await cashMovement(db, current, { sessionId: row.sessionId, originId: id, kind: 'WITHDRAWAL', amount: row.amount,
           reason: row.reason, reference: row.destination, actorId: row.requesterId, approvedById: actor(current) });
+        await this.financial.movement(db, movement);
       }
       const saved = await db.posWithdrawal.update({ where, data: { state: approve ? 'APPROVED' : 'REJECTED',
         deciderId: actor(current), decidedAt: new Date() } });

@@ -279,7 +279,7 @@ export class InventoryLedger {
         beforeBranch: before.quantity, afterBranch: after.quantity,
         deltaFree, deltaReserved, deltaBlocked, deltaChecking, deltaTransit, beforeBalance, afterBalance,
         revision: position.revision + 1, reversalOfId: input.reversalOfId, transferItemId: input.transferItemId,
-      }, select: { id: true },
+      }, select: { id: true, totalValue: true },
     });
   }
 

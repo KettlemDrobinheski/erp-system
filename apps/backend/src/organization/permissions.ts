@@ -122,6 +122,21 @@ export const permissions = [
   'pos.reports.read',
   'pos.reports.export',
   'pos.audit.read',
+  'finance.cutover.read', 'finance.cutover.manage',
+  'finance.catalog.read', 'finance.catalog.manage',
+  'finance.accounts.read', 'finance.accounts.manage',
+  'finance.journal.read', 'finance.journal.post', 'finance.journal.reverse',
+  'finance.audit.read',
+  'finance.payables.read', 'finance.payables.create', 'finance.receivables.read', 'finance.receivables.create',
+  'finance.payments.request', 'finance.receipts.request', 'finance.approvals.manage', 'finance.approvals.decide',
+  'finance.settlements.post', 'finance.settlements.cancel', 'finance.settlements.reverse', 'finance.titles.cancel',
+  'finance.reports.read', 'finance.reports.export',
+  'finance.transfers.read', 'finance.transfers.dispatch', 'finance.transfers.confirm', 'finance.transfers.reverse',
+  'finance.reconciliation.read', 'finance.reconciliation.evidence', 'finance.reconciliation.match', 'finance.reconciliation.reverse',
+  'finance.pos.read', 'finance.pos.configure', 'finance.pos.activate', 'finance.pos.replay',
+  'finance.external.read', 'finance.external.settle', 'finance.external.reverse',
+  'finance.pos.opening.import', 'finance.credit_refunds.pay', 'finance.credit_refunds.reverse', 'finance.credit_refunds.reclassify',
+  'finance.external.offset',
 ] as const;
 
 export type PermissionKey = typeof permissions[number];
@@ -196,6 +211,10 @@ export const ownerOnlyPermissions = new Set<PermissionKey>([
   'inventory.settings.manage',
   'pos.authorities.manage', 'pos.payments.policy',
   'customers.identity.manage', 'customers.evidence.approve',
+  'finance.cutover.manage',
+  'finance.approvals.manage',
+  'finance.pos.configure',
+  'finance.pos.opening.import',
 ]);
 
 export function operationalBaseline(kind: RoleKind): readonly PermissionKey[] | undefined {

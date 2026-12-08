@@ -139,11 +139,38 @@ export class PosCreditService {
     const zone = (await db.company.findUniqueOrThrow({ where: { id: companyId }, select: { timeZone: true } })).timeZone;
     const today = todayIn(zone);
     const due = dueDate(today, profile.termDays ?? policy.termDays, policy.dueMode === 'FIXED_DAY' ? profile.dueDay ?? policy.dueDay : null);
-    const debts = await db.posCreditObligation.findMany({ where: { companyId, customerId }, select: { saleId: true, original: true, buyerId: true, dueDate: true } });
-    const credits = await db.posRefund.groupBy({ by: ['saleId'], where: { companyId, saleId: { in: debts.map((row) => row.saleId) },
+    const debts = await db.posCreditObligation.findMany({ where: { companyId, customerId },
+      select: { saleId: true, branchId: true, original: true, buyerId: true, dueDate: true, financialTitle: { select: { id: true, amount: true } } } });
+    const credits = await db.posRefund.groupBy({ by: ['branchId', 'saleId'], where: { companyId, OR: debts.map(({ branchId, saleId }) => ({ branchId, saleId })),
       kind: 'STORE_CREDIT', state: 'CONFIRMED' }, _sum: { amount: true } });
-    const obligations = debts.map((row) => ({ ...row, original: row.original.minus(credits.find((item) => item.saleId === row.saleId)?._sum.amount ?? 0) }))
-      .filter((row) => row.original.gt(0));
+    const activeBranches = debts.length ? await db.financialPosConfiguration.findMany({
+      where: { companyId, branchId: { in: [...new Set(debts.map((d) => d.branchId))] }, activatedAt: { not: null } }, select: { branchId: true },
+    }) : [];
+    const active = new Set(activeBranches.map((r) => r.branchId));
+    const linked = debts.flatMap((row) => row.financialTitle && active.has(row.branchId) ? [{ branchId: row.branchId, titleId: row.financialTitle.id }] : []);
+    const eliminated = active.size ? await db.financialOpeningItem.findMany({ where: {
+      companyId, branchId: { in: [...active] }, kind: 'CREDIT', amount: 0, sourceId: { in: debts.map((d) => d.saleId) },
+    }, select: { branchId: true, saleId: true } }) : [];
+    const paid = linked.length ? await db.financialSettlement.groupBy({ by: ['branchId', 'titleId'],
+      where: { companyId, OR: linked, state: 'POSTED' }, _sum: { principal: true } }) : [];
+    const reductions = linked.length ? await db.financialPosEvent.groupBy({ by: ['branchId', 'saleId'],
+      where: { companyId, kind: 'RETURN', OR: debts.filter((row) => row.financialTitle).map(({ branchId, saleId }) => ({ branchId, saleId })) },
+      _sum: { creditReduction: true } }) : [];
+    const reallocated = linked.length ? await db.financialCreditRefund.findMany({ where: { companyId, branchId: { in: [...active] },
+      saleId: { in: debts.map((d) => d.saleId) } }, select: { branchId: true, saleId: true,
+        actions: { where: { kind: 'REALLOCATION' }, select: { amount: true } },
+      } }) : [];
+    const obligations = debts.filter((d) => !eliminated.some((r) => r.branchId === d.branchId && r.saleId === d.saleId)).map((row) => {
+      const financial = active.has(row.branchId) ? row.financialTitle : null;
+      const reduction = financial
+        ? reductions.find((r) => r.branchId === row.branchId && r.saleId === row.saleId)?._sum.creditReduction
+        : credits.find((r) => r.branchId === row.branchId && r.saleId === row.saleId)?._sum.amount;
+      const settlement = financial && paid.find((p) => p.branchId === row.branchId && p.titleId === financial.id);
+      const allocated = financial ? reallocated.filter((r) => r.branchId === row.branchId && r.saleId === row.saleId)
+        .flatMap((r) => r.actions).reduce((sum, item) => sum.plus(item.amount), new Decimal(0)) : 0;
+      return { ...row, original: (financial?.amount ?? row.original).minus(reduction ?? 0)
+        .minus(settlement ? settlement._sum.principal ?? 0 : 0).minus(allocated) };
+    }).filter((row) => row.original.gt(0));
     const reserved = await db.posCreditReservation.findMany({ where: { companyId, customerId, saleId: { not: sale.id },
       expiresAt: { gt: now }, releasedAt: null, consumedAt: null }, select: { amount: true, buyerId: true } });
     const open = obligations.map(({ original, buyerId }) => ({ amount: original, buyerId })).concat(reserved);

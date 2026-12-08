@@ -124,7 +124,7 @@ export class PosSalesService {
       await this.saveLines(db, current, sale.id, priced.lines);
       await posAudit(db, current, 'PosSale', sale.id, 'sale.create', { total: sale.total.toFixed(2), revision: sale.revision });
       return saleView(sale);
-    });
+    }, 'sequence');
   }
 
   change(ctx: PosContext, id: string, input: ModifySaleDto, key?: string) {
@@ -175,9 +175,11 @@ export class PosSalesService {
 
   async assertCommercial(db: Db, ctx: PosContext, sale: PosSale) {
     const cart = sale.cart as unknown as CartDto;
-    const percent = await this.commercialPercent(db, ctx, sale);
-    const requires = cart.items.some((item) => item.manualPrice !== undefined) || sale.surcharge.gt(0)
-      || percent.gt(await this.cap(db, ctx, 'pos.discounts.apply'));
+    const manualPrice = cart.items.some((item) => item.manualPrice !== undefined);
+    const percent = manualPrice ? new Decimal(100)
+      : sale.subtotal.gt(0) ? sale.discounts.plus(sale.surcharge).times(100).div(sale.subtotal) : zero;
+    const requires = manualPrice || sale.surcharge.gt(0)
+      || (percent.gt(0) && percent.gt(await this.cap(db, ctx, 'pos.discounts.apply')));
     if (!requires) return;
     if (sale.approvedRevision !== sale.revision || !sale.approvalUntil || sale.approvalUntil <= new Date() || !sale.approvedById) {
       throw new ConflictException('A venda exige aprovação vigente.');
@@ -307,31 +309,50 @@ export class PosSalesService {
     }
     const rows = [];
     const now = new Date();
+    const productIds = [...new Set(input.items.map(({ productId }) => productId.toLowerCase()))];
+    const catalog = await db.$queryRaw<{
+      id: string; name: string; defaultPrice: Money | null; sellingMode: string; baseUnitId: string;
+      trackStock: boolean; trackLots: boolean; trackExpiry: boolean; disabledAt: Date | null;
+      available: boolean | null; branchPrice: Money | null; promotionId: string | null; promotionPrice: Money | null;
+    }[]>`
+      SELECT p.id, p.name, p."defaultPrice", p."sellingMode"::text, p."baseUnitId", p."trackStock",
+        p."trackLots", p."trackExpiry", p."disabledAt", bp.available, bp.price AS "branchPrice",
+        promo.id AS "promotionId", promo.price AS "promotionPrice"
+      FROM "Product" p
+      LEFT JOIN "BranchProduct" bp ON bp."companyId" = p."companyId" AND bp."productId" = p.id
+        AND bp."branchId" = ${branchId}::uuid
+      LEFT JOIN LATERAL (
+        SELECT pp.id, pp.price FROM "ProductPromotion" pp
+        WHERE pp."companyId" = p."companyId" AND pp."productId" = p.id AND pp."branchId" = ${branchId}::uuid
+          AND pp.status = 'ACTIVE' AND pp."startsAt" <= ${now} AND pp."endsAt" > ${now}
+        LIMIT 1
+      ) promo ON true
+      WHERE p."companyId" = ${companyId}::uuid AND p.id = ANY(${productIds}::uuid[])
+    `;
+    const byProduct = new Map(catalog.map((product) => [product.id, product]));
     for (const [i, line] of input.items.entries()) {
-      const info = await this.ledger.product(db, companyId, line.productId);
-      const product = await db.product.findUniqueOrThrow({ where: { companyId_id: { companyId, id: line.productId } },
-        select: { name: true, defaultPrice: true, sellingMode: true } });
-      const offer = await db.branchProduct.findUnique({ where: { companyId_productId_branchId: { companyId, branchId, productId: line.productId } },
-        select: { available: true, price: true } });
-      if (offer?.available === false) throw new ConflictException('Produto indisponível na filial.');
-      const measures = await this.ledger.measure(db, companyId, info, line.quantity, line.unitId);
+      const product = byProduct.get(line.productId.toLowerCase());
+      if (!product || !product.trackStock || product.disabledAt) throw new NotFoundException('Produto indisponível no estoque.');
+      if (product.available === false) throw new ConflictException('Produto indisponível na filial.');
+      const measures = await this.ledger.measure(db, companyId, product, line.quantity, line.unitId);
       if (product.sellingMode === 'UNIT' && !measures.baseQuantity.isInteger()) throw new BadRequestException('Produto exige unidades inteiras.');
       if (line.locationId) await this.ledger.location(db, companyId, branchId, line.locationId);
-      const promo = await db.productPromotion.findFirst({ where: { companyId, branchId, productId: line.productId, status: 'ACTIVE',
-        startsAt: { lte: now }, endsAt: { gt: now } }, select: { id: true, price: true } });
-      const tier = await db.posPriceTier.findFirst({ where: { companyId, branchId, productId: line.productId, enabled: true,
-        minimum: { lte: measures.baseQuantity } }, orderBy: { minimum: 'desc' } });
-      const unitPrice = line.manualPrice !== undefined ? new Decimal(line.manualPrice) : promo?.price ?? tier?.price ?? offer?.price ?? product.defaultPrice;
+      const tier = line.manualPrice === undefined && product.promotionId === null
+        ? await db.posPriceTier.findFirst({ where: { companyId, branchId, productId: line.productId, enabled: true,
+          minimum: { lte: measures.baseQuantity } }, orderBy: { minimum: 'desc' } }) : null;
+      const unitPrice = line.manualPrice !== undefined ? new Decimal(line.manualPrice)
+        : product.promotionPrice ?? tier?.price ?? product.branchPrice ?? product.defaultPrice;
       if (unitPrice === null) throw new ConflictException('Preço indisponível.');
-      const source = line.manualPrice !== undefined ? 'MANUAL' : promo ? 'PROMOTION' : tier ? 'TIER' : offer?.price ? 'BRANCH' : 'COMPANY';
-      const sourceId = source === 'PROMOTION' ? promo!.id : source === 'TIER' ? tier!.id : null;
+      const source = line.manualPrice !== undefined ? 'MANUAL' : product.promotionId ? 'PROMOTION'
+        : tier ? 'TIER' : product.branchPrice ? 'BRANCH' : 'COMPANY';
+      const sourceId = source === 'PROMOTION' ? product.promotionId : source === 'TIER' ? tier!.id : null;
       const gross = cents(measures.baseQuantity.times(unitPrice));
       if (gross.gte(priceLimit)) throw new BadRequestException('Valor do item fora dos limites.');
       if (line.discount !== undefined && line.discountPercent !== undefined) throw new BadRequestException('Escolha desconto em valor ou percentual.');
       const discount = line.discountPercent !== undefined ? cents(gross.mul(line.discountPercent).div(100)) : new Decimal(line.discount ?? 0);
       if (discount.gt(gross) || new Decimal(line.discountPercent ?? 0).gt(100)) throw new BadRequestException('Desconto do item inválido.');
       rows.push({ ...measures, line: i + 1, name: product.name, productId: line.productId, locationId: emptyToUndefined(line.locationId ?? null),
-        unitPrice, source, sourceId, gross, discount, tracked: info.trackStock });
+        unitPrice, source, sourceId, gross, discount, tracked: product.trackStock });
     }
     const subtotal = rows.reduce((a, line) => a.plus(line.gross), zero);
     const bases = rows.map((row) => row.gross.minus(row.discount));

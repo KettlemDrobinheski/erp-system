@@ -82,13 +82,17 @@ export class ProvisionService {
     });
     await tx.stockLocation.create({ data: { companyId, branchId: headquarters.id, code: 'PADRAO',
       name: 'Localização padrão', isDefault: true }, select: { id: true } });
-    const roles = await Promise.all(Object.entries(defaults).map(([kind, profile]) => tx.role.create({
-      data: {
-        companyId, kind: kind as RoleKind, name: profile.name,
-        permissions: { createMany: { data: profile.permissions.map((permissionKey) => ({ permissionKey })) } },
-      },
+    const profiles = Object.entries(defaults);
+    const roles = await tx.role.createManyAndReturn({
+      data: profiles.map(([kind, profile]) => ({ companyId, kind: kind as RoleKind, name: profile.name })),
       select: { id: true, kind: true },
-    })));
+    });
+    const roleIds = new Map(roles.map(({ id, kind }) => [kind, id]));
+    await tx.rolePermission.createMany({
+      data: profiles.flatMap(([kind, profile]) => profile.permissions.map((permissionKey) => ({
+        companyId, roleId: roleIds.get(kind as RoleKind)!, permissionKey,
+      }))),
+    });
     const ownerRole = roles.find(({ kind }) => kind === 'OWNER')!;
     const membership = await tx.membership.create({
       data: {

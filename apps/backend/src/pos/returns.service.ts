@@ -10,6 +10,7 @@ import { cashMovement, expectedCash, guardBlind } from './cash-book';
 import { PosStockService } from './stock.service';
 import { PosPaymentsService } from './payments.service';
 import type { ReasonDto } from './dto';
+import { FinancialPosProjector } from '../financial/pos-projector';
 
 const zero = new Decimal(0);
 const refunded = (row: PosRefund) => ({ id: row.id, paymentId: row.paymentId, kind: row.kind, amount: row.amount.toFixed(2),
@@ -18,7 +19,8 @@ const refunded = (row: PosRefund) => ({ id: row.id, paymentId: row.paymentId, ki
 @Injectable()
 export class PosReturnsService {
   constructor(@Inject(PosScope) private readonly scope: PosScope, @Inject(PosStockService) private readonly stock: PosStockService,
-    @Inject(InventoryLedger) private readonly ledger: InventoryLedger, @Inject(PosPaymentsService) private readonly payments: PosPaymentsService) {}
+    @Inject(InventoryLedger) private readonly ledger: InventoryLedger, @Inject(PosPaymentsService) private readonly payments: PosPaymentsService,
+    @Inject(FinancialPosProjector) private readonly financial: FinancialPosProjector) {}
 
   request(ctx: PosContext, saleId: string, input: ReturnDto, key?: string) {
     return this.scope.write(ctx, 'pos.returns.request', key, 'return.request', { saleId, ...input }, async (db, current) => {
@@ -87,6 +89,7 @@ export class PosReturnsService {
         if (total.gt(0)) await this.refundSplit(db, current, origin, row, total);
       }
       const saved = await db.posReturn.update({ where, data: { state: approve ? 'APPROVED' : 'REJECTED', total, approverId: actor(current), decidedAt: new Date() } });
+      if (approve) await this.financial.returned(db, saved, actor(current));
       await posAudit(db, current, 'PosSale', row.saleId, 'return.decided', { returnId: row.id, state: saved.state, value: total.toFixed(2), reason: input.reason });
       return { id, state: saved.state, total: total.toFixed(2) };
     });
@@ -185,6 +188,7 @@ export class PosReturnsService {
         confirmedAt: new Date(), confirmedById: actor(current) } });
       if (!row.returnId) await db.posPayment.update({ where: { companyId_branchId_saleId_id: { ...scope, saleId: row.saleId, id: row.paymentId } },
         data: { state: 'REFUNDED' } });
+      await this.financial.externalRefund(db, saved, actor(current));
       await posAudit(db, current, 'PosSale', row.saleId, 'refund.confirmed', { refundId: id, reason: input.reason });
       return refunded(saved);
     });

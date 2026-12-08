@@ -13,7 +13,7 @@ export function cashMovement(db: Db, ctx: PosContext, data: {
   sessionId: string; kind: PosCashKind; amount: Prisma.Decimal; originId: string; reason: string; reference?: string; approvedById?: string; actorId?: string;
 }) {
   return db.posCashMovement.create({ data: { ...scopeKey(ctx), ...data, reason: safePosNote(data.reason),
-    reference: data.reference === undefined ? undefined : safePosNote(data.reference), actorId: data.actorId ?? actor(ctx) }, select: { id: true } });
+    reference: data.reference === undefined ? undefined : safePosNote(data.reference), actorId: data.actorId ?? actor(ctx) } });
 }
 export async function guardBlind(db: Db, ctx: PosContext, sessionId: string) {
   const current = await db.posClosing.findUnique({ where: closingKey(ctx, sessionId),

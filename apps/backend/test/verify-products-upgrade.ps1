@@ -248,7 +248,8 @@ SELECT jsonb_build_array(
 '@
   $beforePos = $posBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
   Assert-Exit 'Falha ao capturar a base da Etapa 07.'
-  corepack yarn workspace @erp-system/backend db:migrate:deploy
+  Copy-Item -LiteralPath (Join-Path $migrationRoot '20261206000700_pos_sales') -Destination $legacy -Recurse
+  corepack yarn workspace @erp-system/backend exec prisma migrate deploy --config $config
   Assert-Exit 'Falha ao aplicar a Etapa 08 descartável.'
   $afterPos = $posBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
   Assert-Exit 'Falha ao conferir a base após a Etapa 08.'
@@ -260,9 +261,128 @@ SELECT jsonb_build_array(
   if ($beforePos -cne $afterPos -or $afterPosRoles -cne $afterCustomerRoles -or $posCounts -ne '173|0|0|0') {
     throw 'A Etapa 08 alterou registros, perfis ou criou operações de PDV indevidas.'
   }
+  @'
+INSERT INTO "PosTerminal" ("companyId", "branchId", id, number, name, "createdById")
+SELECT "companyId", id, '00000000-0000-4000-8000-000000000031', 1, 'Terminal fixture',
+       '00000000-0000-4000-8000-000000000001'
+FROM "Branch" ORDER BY id LIMIT 1;
+'@ | docker exec -i $container psql -X -q -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao preparar o terminal legado.'
+  $financialBaseline = @'
+SELECT jsonb_build_array(
+  (SELECT jsonb_agg(key ORDER BY key) FROM "Permission" WHERE key NOT LIKE 'finance.%.%'),
+  (SELECT jsonb_agg(to_jsonb(r) ORDER BY r."companyId", r."roleId", r."permissionKey") FROM "RolePermission" r),
+  (SELECT jsonb_agg(to_jsonb(m) ORDER BY migration_name) FROM "_prisma_migrations" m
+    WHERE migration_name < '20261207000000_financial_foundation'),
+  (SELECT to_jsonb(t) FROM "PosTerminal" t),
+  (SELECT to_jsonb(c) FROM "Customer" c),
+  (SELECT to_jsonb(p) FROM "StockPosition" p),
+  (SELECT to_jsonb(m) FROM "StockMovement" m)
+);
+'@
+  $beforeFinancial = $financialBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar a base legada antes da Etapa 09.'
+  Copy-Item -LiteralPath (Join-Path $migrationRoot '20261207000000_financial_foundation') -Destination $legacy -Recurse
+  corepack yarn workspace @erp-system/backend exec prisma migrate deploy --config $config
+  Assert-Exit 'Falha ao aplicar a Etapa 09 descartável.'
+  $afterFinancial = $financialBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar a base após a Etapa 09.'
+  $financialCounts = 'SELECT (SELECT count(*) FROM "Permission"), (SELECT count(*) FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL), (SELECT count(*) FROM "FinancialJournal"), (SELECT count(*) FROM "FinancialCutover");' |
+    docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir a estrutura financeira.'
+  if ($beforeFinancial -cne $afterFinancial -or $financialCounts -ne '183|9|0|0') {
+    throw 'A Etapa 09 alterou registros legados ou criou operações financeiras indevidas.'
+  }
+  $operationBaseline = $financialBaseline.Replace("WHERE key NOT LIKE 'finance.%.%'", "WHERE key NOT IN ('finance.payables.read','finance.payables.create','finance.receivables.read','finance.receivables.create','finance.payments.request','finance.receipts.request','finance.approvals.manage','finance.approvals.decide','finance.settlements.post','finance.settlements.cancel','finance.settlements.reverse','finance.titles.cancel','finance.reports.read','finance.reports.export')")
+  $beforeTitles = $operationBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar a base antes dos títulos financeiros.'
+  Copy-Item -LiteralPath (Join-Path $migrationRoot '20261207000100_financial_titles') -Destination $legacy -Recurse
+  corepack yarn workspace @erp-system/backend exec prisma migrate deploy --config $config
+  Assert-Exit 'Falha ao aplicar a migração descartável de títulos.'
+  $afterTitles = $operationBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir a base após os títulos financeiros.'
+  $titleCounts = 'SELECT (SELECT count(*) FROM "Permission"), (SELECT count(*) FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL), (SELECT count(*) FROM "FinancialTitle"), (SELECT count(*) FROM "FinancialSettlement");' |
+    docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir a estrutura de títulos.'
+  if ($beforeTitles -cne $afterTitles -or $titleCounts -ne '197|10|0|0') {
+    throw 'A migração de títulos alterou dados, permissões ou histórico legados.'
+  }
+  $treasuryBaseline = $financialBaseline.Replace("WHERE key NOT LIKE 'finance.%.%'", "WHERE key NOT LIKE 'finance.transfers.%' AND key NOT LIKE 'finance.reconciliation.%'")
+  $beforeTreasury = $treasuryBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar a base antes da tesouraria.'
+  Copy-Item -LiteralPath (Join-Path $migrationRoot '20261207000200_financial_treasury') -Destination $legacy -Recurse
+  corepack yarn workspace @erp-system/backend exec prisma migrate deploy --config $config
+  Assert-Exit 'Falha ao aplicar a migração descartável de tesouraria.'
+  $afterTreasury = $treasuryBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir a base após a tesouraria.'
+  $treasuryCounts = 'SELECT (SELECT count(*) FROM "Permission"), (SELECT count(*) FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL), (SELECT count(*) FROM "FinancialTransfer"), (SELECT count(*) FROM "FinancialEvidence"), (SELECT count(*) FROM "FinancialMatch");' |
+    docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir a estrutura de tesouraria.'
+  if ($beforeTreasury -cne $afterTreasury -or $treasuryCounts -ne '205|11|0|0|0') {
+    throw 'A migração de tesouraria alterou dados, permissões ou histórico legados.'
+  }
+  @'
+BEGIN;
+INSERT INTO "FinancialCutover" ("companyId","cutoverDate")
+VALUES ('00000000-0000-4000-8000-000000000003','2025-01-01');
+INSERT INTO "FinancialCategory" ("companyId",id,code,name,nature,postable) VALUES
+ ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000040','A','Clientes','ASSET',true),
+ ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000041','R','Receitas','REVENUE',true);
+INSERT INTO "FinancialJournal" ("companyId","branchId",id,"actorId","competenceDate",description)
+SELECT "companyId",id,'00000000-0000-4000-8000-000000000042','00000000-0000-4000-8000-000000000001','2025-01-01','Título legado'
+FROM "Branch" WHERE "companyId"='00000000-0000-4000-8000-000000000003' ORDER BY id LIMIT 1;
+INSERT INTO "FinancialLine" ("companyId","branchId","journalId","number","categoryId",side,amount)
+SELECT j."companyId",j."branchId",j.id,x.n,x.category::uuid,x.side::"FinancialSide",10.00
+FROM "FinancialJournal" j CROSS JOIN (VALUES
+ (1,'00000000-0000-4000-8000-000000000040','DEBIT'),
+ (2,'00000000-0000-4000-8000-000000000041','CREDIT')) x(n,category,side);
+UPDATE "FinancialJournal" SET sealed=true WHERE id='00000000-0000-4000-8000-000000000042';
+INSERT INTO "FinancialTitle" ("companyId","branchId",id,kind,"customerId",reference,description,amount,"controlCategoryId","journalId")
+SELECT "companyId","branchId",'00000000-0000-4000-8000-000000000043','RECEIVABLE','00000000-0000-4000-8000-000000000030',
+ 'LEGADO-FIN','Título legado',10.00,'00000000-0000-4000-8000-000000000040',id
+FROM "FinancialJournal" WHERE id='00000000-0000-4000-8000-000000000042';
+INSERT INTO "FinancialInstallment" ("companyId","branchId","titleId","number","dueDate",principal)
+SELECT "companyId","branchId",id,1,'2025-02-01',10.00 FROM "FinancialTitle" WHERE reference='LEGADO-FIN';
+COMMIT;
+'@ | docker exec -i $container psql -X -q -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao preparar um título financeiro legado.'
+  $posFinanceBaseline = $financialBaseline.Replace("WHERE key NOT LIKE 'finance.%.%'", "WHERE key NOT LIKE 'finance.pos.%' AND key NOT LIKE 'finance.external.%'") + @'
+SELECT jsonb_build_array(
+  (SELECT to_jsonb(t) - 'posCreditSaleId' FROM "FinancialTitle" t WHERE reference='LEGADO-FIN'),
+  (SELECT to_jsonb(i) FROM "FinancialInstallment" i WHERE "titleId"='00000000-0000-4000-8000-000000000043'),
+  (SELECT to_jsonb(j) FROM "FinancialJournal" j WHERE id='00000000-0000-4000-8000-000000000042'),
+  (SELECT jsonb_agg(to_jsonb(l) ORDER BY "number") FROM "FinancialLine" l WHERE "journalId"='00000000-0000-4000-8000-000000000042')
+);
+'@
+  $beforePosFinance = $posFinanceBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar a base anterior à integração financeira.'
+  Copy-Item -LiteralPath (Join-Path $migrationRoot '20261207000300_financial_pos') -Destination $legacy -Recurse
+  corepack yarn workspace @erp-system/backend exec prisma migrate deploy --config $config
+  Assert-Exit 'Falha ao aplicar a migração descartável da integração financeira.'
+  $afterPosFinance = $posFinanceBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir a base após a integração financeira.'
+  $posFinanceCounts = 'SELECT (SELECT count(*) FROM "Permission"), (SELECT count(*) FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL), (SELECT count(*) FROM "FinancialPosConfiguration"), (SELECT count(*) FROM "FinancialPosEvent"), (SELECT count(*) FROM "FinancialExternalReceivable");' |
+    docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir a estrutura de integração financeira.'
+  if (($beforePosFinance -join "`n") -cne ($afterPosFinance -join "`n") -or $posFinanceCounts -ne '212|12|0|0|0') {
+    throw 'A integração financeira alterou registros legados ou ativou filiais durante o upgrade.'
+  }
+  $completionBaseline = $posFinanceBaseline.Replace("WHERE key NOT LIKE 'finance.pos.%' AND key NOT LIKE 'finance.external.%'", "WHERE key NOT IN ('finance.pos.opening.import','finance.credit_refunds.pay','finance.credit_refunds.reverse','finance.credit_refunds.reclassify','finance.external.offset')")
+  $beforeCompletion = $completionBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao capturar a base antes da nova carga financeira.'
+  corepack yarn workspace @erp-system/backend db:migrate:deploy
+  Assert-Exit 'Falha ao aplicar a migração descartável de conclusão.'
+  $afterCompletion = $completionBaseline | docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir a base depois da nova carga financeira.'
+  $completionCounts = 'SELECT (SELECT count(*) FROM "Permission"), (SELECT count(*) FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL), (SELECT count(*) FROM "FinancialPosConfiguration"), (SELECT count(*) FROM "FinancialPosBackfill"), (SELECT count(*) FROM "FinancialOpeningItem");' |
+    docker exec -i $container psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d erp_stage05_upgrade
+  Assert-Exit 'Falha ao conferir a estrutura de carga e compensação.'
+  if (($beforeCompletion -join "`n") -cne ($afterCompletion -join "`n") -or $completionCounts -ne '217|13|0|0|0') {
+    throw 'A migração de conclusão alterou registros legados ou preparou filiais durante o upgrade.'
+  }
   corepack yarn workspace @erp-system/backend exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
   Assert-Exit 'Schema Prisma divergente após o upgrade.'
-  Write-Output 'Upgrade validado: organização, perfil personalizado, catálogo, fornecedor, estoque e cliente preservados. 173 permissões e nenhuma operação de PDV criada.'
+  Write-Output 'Upgrade validado: dados, perfis, histórico e permissões legados preservados. Treze migrações, 217 permissões e nenhuma filial ativada pelo upgrade.'
 } finally {
   if ($started) { docker stop $container | Out-Null }
   $env:DATABASE_URL = $previousUrl

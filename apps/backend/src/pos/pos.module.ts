@@ -17,9 +17,10 @@ import { PosClosingService } from './closing.service';
 import { PosReturnsService } from './returns.service';
 import { PosOperationsController } from './operations.controller';
 import { PosReportsService } from './reports.service';
+import { FinancialModule } from '../financial/financial.module';
 
 @Module({
-  imports: [AuthModule, OrganizationModule, PrismaModule, InventoryModule, CustomersModule],
+  imports: [AuthModule, OrganizationModule, PrismaModule, InventoryModule, CustomersModule, FinancialModule],
   controllers: [PosCashController, PosSalesController, PosPaymentsController, PosOperationsController],
   providers: [PosScope, PosCashService, PosSalesService, PosPaymentsService, PosStockService, PosCreditService,
     PosClosingService, PosReturnsService, PosReportsService],

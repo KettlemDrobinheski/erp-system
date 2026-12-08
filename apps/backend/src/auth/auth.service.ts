@@ -9,7 +9,6 @@ import { PrismaService } from '../prisma/prisma.service';
 const issuer = 'erp-system';
 const audience = 'erp-system-api';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const identity = { id: true, email: true } as const;
 
 export interface AuthPrincipal {
   user: AuthUserDto;
@@ -83,12 +82,14 @@ export class AuthService {
       || typeof claims.sid !== 'string' || !uuid.test(claims.sid)) {
       throw new UnauthorizedException('Sessão inválida.');
     }
-    const session = await this.prisma.database.session.findFirst({
-      where: { id: claims.sid, userId: claims.sub, ...activeSession(new Date()) },
-      select: { id: true, user: { select: identity } },
-    });
+    const [session] = await this.prisma.database.$queryRaw<(AuthUserDto & { sessionId: string })[]>`
+      SELECT u.id, u.email, s.id AS "sessionId" FROM "Session" s
+      JOIN "User" u ON u.id = s."userId"
+      WHERE s.id = ${claims.sid}::uuid AND u.id = ${claims.sub}::uuid
+        AND s."expiresAt" > ${new Date()} AND s."revokedAt" IS NULL AND u."disabledAt" IS NULL
+    `;
     if (!session) throw new UnauthorizedException('Sessão inválida.');
-    return { user: session.user, sessionId: session.id };
+    return { user: { id: session.id, email: session.email }, sessionId: session.sessionId };
   }
 
   async logout(principal: AuthPrincipal) {

@@ -62,9 +62,10 @@ export class PosStockService {
       const held = active.filter((row) => row.itemId === item.id).reduce((sum, row) => sum.plus(row.quantity), new Decimal(0));
       if (!held.eq(item.baseQuantity)) throw new ConflictException('Reserva inconsistente. Recupere o pagamento.');
     }
-    if (!active.length) return;
+    if (!active.length) return [];
     const op = await this.operation(db, ctx, saleId, 'pos.issue');
     const today = await this.ledger.day(db, ctx.tenant.companyId);
+    const issuedCosts: (Prisma.Decimal | null)[] = [];
     for (const allocation of active) {
       const pos = await this.position(op, allocation);
       await this.ledger.product(db, allocation.companyId, pos.productId);
@@ -72,8 +73,10 @@ export class PosStockService {
       const movement = await this.ledger.post(op, pos, { type: 'SALE', baseQuantity: allocation.quantity,
         delta: { reserved: allocation.quantity.negated() }, reason: 'POS' });
       await this.finishAllocation(op, allocation, { issuedId: movement.id });
+      issuedCosts.push(movement.totalValue);
     }
     await this.done(op, active.length);
+    return issuedCosts;
   }
 
   async release(db: Db, ctx: PosContext, saleId: string) {

@@ -5,11 +5,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApplication } from '../src/application';
 import { AuthService } from '../src/auth/auth.service';
 import { hashPassword } from '../src/auth/password';
+import { FinancialPosProjector } from '../src/financial/pos-projector';
 import { InventoryLedger } from '../src/inventory/ledger';
 import { ProvisionService } from '../src/organization/provision.service';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { Decimal } from '../src/products/values';
-import { takePosTimings } from '../src/pos/timings';
+import { posTimingsEnabled, takePosTimings } from '../src/pos/timings';
 import { openPosProcess } from './pos-process';
 
 const url = process.env.POS_TEST_DATABASE_URL;
@@ -17,6 +18,7 @@ const prolonged = process.env.POS_LOAD_PROLONGED === '1';
 const isolatedProfiles = process.env.POS_LOAD_PROFILES === '1';
 const sustainedSmall = process.env.POS_LOAD_SMALL === '1';
 const homologation = Number(process.env.POS_HOMOLOGATION_BOXES ?? 0);
+const financeLoadSeconds = Number(process.env.FINANCE_ACTIVE_LOAD_SECONDS ?? 0);
 describe.skipIf(!url)('PDV HTTP', () => {
   let app: INestApplication;
   let base: string;
@@ -73,7 +75,7 @@ describe.skipIf(!url)('PDV HTTP', () => {
   beforeAll(async () => {
     vi.stubEnv('DATABASE_URL', url);
     vi.stubEnv('AUTH_JWT_SECRET', randomBytes(32).toString('hex'));
-    if (prolonged || isolatedProfiles || sustainedSmall || homologation) vi.stubEnv('AUTH_ACCESS_TTL_SECONDS', '900');
+    if (prolonged || isolatedProfiles || sustainedSmall || homologation || financeLoadSeconds) vi.stubEnv('AUTH_ACCESS_TTL_SECONDS', '900');
     app = await createApplication(process.env.POS_LOAD_TEST === '1' ? new ConsoleLogger({ logLevels: ['error'] }) : false);
     await app.listen(0, '127.0.0.1');
     base = await app.getUrl() + '/api/v1/companies/';
@@ -1012,7 +1014,8 @@ describe.skipIf(!url)('PDV HTTP', () => {
         while (!legacyWaiting && performance.now() < deadline) {
           const [locks] = await db.$queryRaw<{ waiting: boolean }[]>`
             SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
-              AND wait_event_type='Lock' AND query LIKE '%FROM "Company" WHERE id =%FOR UPDATE%') AS waiting`;
+              AND wait_event_type='Lock' AND wait_event = 'advisory'
+              AND query LIKE '%pg_advisory_xact_lock(hashtextextended%') AS waiting`;
           legacyWaiting = locks.waiting;
           if (!legacyWaiting) await new Promise((resolve) => setTimeout(resolve, 15));
         }
@@ -1176,4 +1179,352 @@ describe.skipIf(!url)('PDV HTTP', () => {
       expect(await db.posCommand.count({ where: { key, companyId: { in: [company, otherOrg.companyId] } } })).toBe(2);
     } finally { await child.close(); }
   }, 25_000);
+
+  it('integra caixa, Pix, cartão, CMV e crediário somente após abertura conferida', async () => {
+    const ownerOfFinance = await actor();
+    const reviewerOfFinance = await actor();
+    const service = app.get(ProvisionService);
+    const principal = await app.get(AuthService).authenticate(owner.accessToken);
+    await service.platformAccess(principal, owner.id, true);
+    const platform = (await app.getUrl()) + '/api/v1/platform/companies';
+    const org = await call<{ company: { id: string }; headquarters: { id: string } }>('', 'POST', 201, {
+      ownerUserId: ownerOfFinance.id, ownerName: 'Proprietário da integração',
+      company: { legalName: 'Org financeira', tradeName: 'Org financeira', document: randomUUID().replaceAll('-', '').toUpperCase() },
+      headquarters: { code: 'MAT', name: 'Matriz', address: 'Rua de teste' },
+    }, owner, undefined, platform);
+    await service.platformAccess(principal, owner.id, false);
+    const address = { companyId: org.company.id, branchId: org.headquarters.id };
+    const root = (await app.getUrl()) + '/api/v1/companies/' + address.companyId;
+    const local = root + '/branches/' + address.branchId;
+    const post = <T = { id: string }>(endpoint: string, route: string, data?: object, who: typeof owner = ownerOfFinance, status = 201, key?: string) =>
+      call<T>(route, 'POST', status, data, who, key, endpoint);
+    const companyFin = root + '/finance/';
+    const financeApi = local + '/finance/';
+    const pos = local + '/pos/';
+    const today = await app.get(InventoryLedger).day(db, address.companyId);
+    await post(companyFin, 'cutover', { cutoverDate: today });
+    const approvalRole = await db.role.create({ data: { companyId: address.companyId, name: 'Validador financeiro', kind: 'CUSTOM' } });
+    await db.rolePermission.create({ data: { companyId: address.companyId, roleId: approvalRole.id, permissionKey: 'finance.pos.activate' } });
+    await db.rolePermission.create({ data: { companyId: address.companyId, roleId: approvalRole.id, permissionKey: 'pos.returns.approve' } });
+    await db.rolePermission.create({ data: { companyId: address.companyId, roleId: approvalRole.id, permissionKey: 'pos.withdrawals.approve' } });
+    await post(root, '/employees', { userId: reviewerOfFinance.id, name: 'Conferente',
+      access: { branchIds: [address.branchId], roleIds: [approvalRole.id] } });
+    const categories = await Promise.all([['CAT-A', 'ASSET'], ['CAT-C', 'ASSET'], ['CAT-R', 'REVENUE'],
+      ['CAT-S', 'ASSET'], ['CAT-G', 'EXPENSE'], ['CAT-F', 'EXPENSE'], ['CAT-P', 'LIABILITY'], ['CAT-E', 'EQUITY']]
+      .map(([code, nature]) => post(companyFin, 'categories', { code, nature, name: code, postable: true })));
+    const [asset, creditAsset, revenue, inventory, cogs, fee, refund, equity] = categories;
+    const [cash, clearing, transit, bank] = await Promise.all([['CASH-A', 'CASH'], ['CLEAR-A', 'CLEARING'], ['TRANS-A', 'IN_TRANSIT'], ['BANK-A', 'BANK']]
+      .map(([code, kind]) => post(financeApi, 'accounts', { code, kind, name: code })));
+    const opening = await post(financeApi, 'journal', { description: 'Abertura auditada', competenceDate: today, cashDate: today, lines: [
+      { side: 'DEBIT', amount: '50', categoryId: asset.id, accountId: cash.id },
+      { side: 'CREDIT', amount: '50', categoryId: equity.id },
+    ] });
+    const setup = {
+      openingJournalId: opening.id, cashAccountId: cash.id, externalAccountId: clearing.id, transitAccountId: transit.id, bankAccountId: bank.id,
+      assetCategoryId: asset.id, creditCategoryId: creditAsset.id, revenueCategoryId: revenue.id, stockCategoryId: inventory.id,
+      costCategoryId: cogs.id, feeCategoryId: fee.id, refundCategoryId: refund.id, cashOpening: '50', bankOpening: '0',
+      openingEvidence: 'INVENTARIO-CAIXA-001',
+    };
+    await post(financeApi, 'pos-setup', { ...setup, cashOpening: '49.99' }, ownerOfFinance, 409);
+    await post(financeApi, 'pos-setup', setup);
+    const units = await call<{ data: { id: string; code: string }[] }>('/units', 'GET', 200, undefined, ownerOfFinance, undefined, root);
+    const group = await post(root, '/categories', { code: 'FIN', name: 'Mercadoria' });
+    const item = await post(root, '/products', { internalCode: 'FIN-PROD', sku: 'FIN-PROD', name: 'Produto financeiro',
+      posDescription: 'Produto financeiro', kind: 'STANDARD',
+      baseUnitId: units.data.find(({ code }) => code === 'KG')!.id, categoryId: group.id, sellingMode: 'WEIGHT' });
+    await call('/products/' + item.id + '/pricing', 'PATCH', 200, { price: '20.00', reason: 'Preço' }, ownerOfFinance, undefined, root);
+    await post(local + '/inventory/', 'entries', { productId: item.id, quantity: '5', cost: '3', justification: 'Entrada verificável' });
+    const terminal = await post(pos, 'terminals', { name: 'Caixa financeiro' });
+    const session = await post(pos, 'sessions', { terminalId: terminal.id, opening: '50' });
+    const buyerApi = local + '/customers';
+    const holder = await post(buyerApi, '', { person: 'INDIVIDUAL', name: 'Titular financeiro', document: '52998224725', birthDate: '1980-01-01' });
+    await call('/credit-policy', 'PATCH', 200, { ...reason, enabled: true, separateApproval: false }, ownerOfFinance, undefined, buyerApi);
+    await post(buyerApi, '/' + holder.id + '/credit/request', reason);
+    await post(buyerApi, '/' + holder.id + '/credit/approve', { ...reason, limit: '12', identityMethod: 'IN_PERSON', identityReference: 'LOJAFIN01' });
+    await call('/' + holder.id + '/pin', 'PUT', 200, { ...reason, identityMethod: 'IN_PERSON', evidenceReference: 'LOJAFIN02', pin: '630287' },
+      ownerOfFinance, undefined, buyerApi);
+    await call('payment-policy', 'PUT', 200, { ...reason, enabled: ['CASH', 'PIX', 'CREDIT', 'STORE_CREDIT'], maxInstallments: 1, minimumInstallment: '1' },
+      ownerOfFinance, undefined, pos);
+    const provider = await post(pos, 'payment-providers', { code: 'PAG-FIN', name: 'Operadora financeira', merchantRef: 'LOJAFIN',
+      terminalRef: 'TERMFIN', methods: ['PIX', 'CREDIT'], brands: ['VISA'] });
+    async function prepared(quantity: string, customerId?: string) {
+      const sale = await post<{ id: string; revision: number; total: string }>(pos, 'sales',
+        { sessionId: session.id, items: [{ productId: item.id, quantity }], customerId });
+      await post(pos, salePath(sale.id, 'prepare'), { revision: sale.revision });
+      return sale;
+    }
+    const historical = await prepared('0.100');
+    await post(pos, salePath(historical.id, 'payments'), { kind: 'CASH', value: '2', tendered: '2' });
+    await post(pos, salePath(historical.id, 'finalize'), { revision: historical.revision });
+    expect(await db.financialPosEvent.count({ where: address })).toBe(0);
+    await post(financeApi, 'pos-setup/activate', reason, ownerOfFinance, 403);
+    await post(financeApi, 'pos-setup/activate', reason, reviewerOfFinance);
+    await post(financeApi, 'pos-setup/replay', {});
+    expect(await db.financialPosEvent.count({ where: { ...address, saleId: historical.id } })).toBe(2);
+    const mixed = await prepared('0.500');
+    await post(pos, salePath(mixed.id, 'payments'), { kind: 'CASH', value: '2', tendered: '2' });
+    const pix = await post(pos, salePath(mixed.id, 'payments'), { kind: 'PIX', value: '3', providerId: provider.id });
+    await post(pos, salePath(mixed.id, 'payments/' + pix.id + '/confirm'), { ...reason, externalReference: 'PIX-FIN-01' });
+    const card = await post(pos, salePath(mixed.id, 'payments'), { kind: 'CREDIT', value: '5', providerId: provider.id, brand: 'VISA' });
+    await post(pos, salePath(mixed.id, 'payments/' + card.id + '/confirm'), { ...reason, nsu: 'FIN234', authorizationRef: 'FIN123' });
+    const finalKey = randomUUID();
+    await Promise.all([post(pos, salePath(mixed.id, 'finalize'), { revision: mixed.revision }, ownerOfFinance, 201, finalKey),
+      post(pos, salePath(mixed.id, 'finalize'), { revision: mixed.revision }, ownerOfFinance, 201, finalKey)]);
+    expect(await db.financialPosEvent.count({ where: { ...address, saleId: mixed.id } })).toBe(2);
+    expect(await db.financialExternalReceivable.count({ where: { ...address, saleId: mixed.id } })).toBe(2);
+    const settle = 'external-receivables/' + mixed.id + '/' + card.id + '/settle';
+    const receipt = await post(financeApi, settle, { date: today, reference: 'EXTRATO-1', gross: '5', fee: '0.10', description: 'Conferido no banco' });
+    const liquidated = await db.financialExternalReceipt.findUniqueOrThrow({
+      where: { companyId_branchId_id: { ...address, id: receipt.id } }, include: { journal: { include: { lines: true } } },
+    });
+    expect(liquidated.journal.lines.find(({ accountId }) => accountId === bank.id)?.amount.toFixed(2)).toBe('4.90');
+    const external = await call<{ paymentId: string; status: string; outstanding: string }[]>('external-receivables', 'GET', 200,
+      undefined, ownerOfFinance, undefined, financeApi);
+    expect(external.find(({ paymentId }) => paymentId === card.id)).toMatchObject({ status: 'SETTLED', outstanding: '0.00' });
+    await post(financeApi, settle, { date: today, reference: 'EXTRATO-2', gross: '1', fee: '0', description: 'Valor repetido' }, ownerOfFinance, 409);
+    await post(financeApi, 'external-receipts/' + receipt.id + '/reverse', { date: today, reason: 'Extrato corrigido' });
+    await post(pos, 'sessions/' + session.id + '/supplies', { ...reason, value: '5' });
+    await call('authorities', 'PUT', 200, { ...reason, roleId: approvalRole.id, discountPercent: '0', withdrawalApproval: '1' },
+      ownerOfFinance, undefined, pos);
+    const withdrawal = await post(pos, 'sessions/' + session.id + '/withdrawals', { ...reason, value: '1', destination: 'Cofre' });
+    await post(pos, 'withdrawals/' + withdrawal.id + '/approve', reason, reviewerOfFinance);
+    expect(await db.financialPosEvent.count({ where: { ...address, kind: 'CASH_MOVEMENT' } })).toBe(2);
+
+    const creditSale = await prepared('0.500', holder.id);
+    const pin = (id: string, revision: number, value: string, status: number) =>
+      post(pos, salePath(id, 'credit/confirm'), { revision, value, pin: '630287' }, ownerOfFinance, status);
+    await pin(creditSale.id, creditSale.revision, '10', 200);
+    await post(pos, salePath(creditSale.id, 'finalize'), { revision: creditSale.revision });
+    const title = await db.financialTitle.findUniqueOrThrow({ where: { companyId_branchId_posCreditSaleId: { ...address, posCreditSaleId: creditSale.id } } });
+    const next = await prepared('0.400', holder.id);
+    await pin(next.id, next.revision, '8', 409);
+    const collected = await post(financeApi, 'receivables/' + title.id + '/settlements', { installmentNumber: 1,
+      accountId: bank.id, bankCategoryId: asset.id, cashDate: today, reference: 'CRED-RECEB-1', principal: '6' });
+    await post(financeApi, 'settlements/' + collected.id + '/post', reason);
+    await pin(next.id, next.revision, '8', 200);
+    await post(pos, salePath(next.id, 'cancel-prepared'), reason);
+    await post(financeApi, 'settlements/' + collected.id + '/reverse', { ...reason, date: today });
+    const again = await prepared('0.400', holder.id);
+    await pin(again.id, again.revision, '8', 409);
+    const lines = await call<{ items: { id: string }[] }>('sales/' + creditSale.id, 'GET', 200, undefined, ownerOfFinance, undefined, pos);
+    const returned = await post(pos, salePath(creditSale.id, 'returns'), { ...reason, sessionId: session.id,
+      items: [{ itemId: lines.items[0].id, quantity: '0.100', condition: 'SELLABLE' }] });
+    await post(pos, 'returns/' + returned.id + '/approve', reason, reviewerOfFinance);
+    const reopenedCredit = await prepared('0.200', holder.id);
+    await pin(reopenedCredit.id, reopenedCredit.revision, '4', 200);
+    await post(pos, salePath(reopenedCredit.id, 'cancel-prepared'), reason);
+    expect(await db.financialPosEvent.count({ where: { ...address, kind: 'SALE' } })).toBe(3);
+    const report = await call<{ competence: { costOfGoodsSold: string } }>('reports/summary?from=' + today + '&through=' + today,
+      'GET', 200, undefined, ownerOfFinance, undefined, financeApi);
+    expect(report.competence.costOfGoodsSold).toBe('3.00');
+    const csv = await request('reports/export?from=' + today + '&through=' + today, 'GET', undefined, ownerOfFinance, undefined, financeApi);
+    expect(csv.status).toBe(200);
+    expect(await csv.text()).toContain('coverage_complete,' + today + ',' + today + ',false');
+    const sold = await call<{ items: { id: string }[] }>('sales/' + mixed.id, 'GET', 200, undefined, ownerOfFinance, undefined, pos);
+    await post(financeApi, 'external-receivables/' + mixed.id + '/' + pix.id + '/settle', {
+      date: today, reference: 'EXTRATO-PIX', gross: '3', fee: '0', description: 'Pix liquidado',
+    });
+    const mixedReturn = await post(pos, salePath(mixed.id, 'returns'), { ...reason, sessionId: session.id,
+      items: [{ itemId: sold.items[0].id, quantity: '0.100', condition: 'SELLABLE' }] });
+    await post(pos, 'returns/' + mixedReturn.id + '/approve', reason, reviewerOfFinance);
+    const pixRefund = await db.posRefund.findFirstOrThrow({ where: { ...address, returnId: mixedReturn.id, kind: 'PIX' } });
+    await post(pos, 'refunds/' + pixRefund.id + '/confirm', { ...reason, reference: 'PIX-REFUND-001' });
+    expect(await db.financialPosEvent.count({ where: { ...address, kind: 'EXTERNAL_REFUND', sourceId: pixRefund.id, journalId: { not: null } } })).toBe(1);
+    const offsetBody = { sourceSaleId: mixed.id, sourcePaymentId: pix.id, targetSaleId: mixed.id, targetPaymentId: card.id,
+      amount: '0.60', reference: 'COMP-FIN-1' };
+    const attempts = await Promise.all([request('external-offsets', 'POST', offsetBody, ownerOfFinance, undefined, financeApi),
+      request('external-offsets', 'POST', { ...offsetBody, reference: 'COMP-FIN-2' }, ownerOfFinance, undefined, financeApi)]);
+    expect(attempts.map((r) => r.status).sort()).toEqual([201, 409]);
+    const accepted = attempts.find((r) => r.status === 201)!;
+    const offset = await accepted.json() as { id: string };
+    await post(financeApi, 'external-offsets/' + offset.id + '/reverse', { ...reason, reference: 'COMP-REV-1' });
+    await post(financeApi, 'external-offsets', { ...offsetBody, reference: 'COMP-FIN-3' });
+    const paid = await post(financeApi, 'receivables/' + title.id + '/settlements', { installmentNumber: 1,
+      accountId: bank.id, bankCategoryId: asset.id, cashDate: today, reference: 'CRED-RECEB-2', principal: '8' });
+    await post(financeApi, 'settlements/' + paid.id + '/post', reason);
+    const afterPayment = await post(pos, salePath(creditSale.id, 'returns'), { ...reason, sessionId: session.id,
+      items: [{ itemId: lines.items[0].id, quantity: '0.100', condition: 'SELLABLE' }] });
+    await post(pos, 'returns/' + afterPayment.id + '/approve', reason, reviewerOfFinance);
+    const obligation = await db.financialPosEvent.findFirstOrThrow({
+      where: { ...address, kind: 'RETURN', sourceId: afterPayment.id }, include: { journal: { include: { lines: true } } },
+    });
+    expect(obligation.creditReduction?.toFixed(2)).toBe('0.00');
+    expect(obligation.journal?.lines.find((row) => row.categoryId === refund.id)?.amount.toFixed(2)).toBe('2.00');
+    await post(financeApi, 'settlements/' + paid.id + '/reverse', { ...reason, date: today }, ownerOfFinance, 409);
+    const payout = await post(financeApi, 'credit-refunds/' + afterPayment.id + '/pay', {
+      ...reason, date: today, medium: 'BANK', reference: 'PAYOUT-01', amount: '0.50',
+    });
+    await post(financeApi, 'settlements/' + paid.id + '/reclassify-reverse', { ...reason, date: today });
+    await post(financeApi, 'credit-refund-actions/' + payout.id + '/reverse', { ...reason, date: today });
+    const actions = await db.financialCreditRefundAction.findMany({ where: { ...address, returnId: afterPayment.id, kind: 'REALLOCATION' } });
+    expect(actions.reduce((sum, row) => sum.plus(row.amount), new Decimal(0)).toFixed(2)).toBe('2.00');
+
+    const role = await db.role.findFirstOrThrow({ where: { companyId: address.companyId, kind: 'CASHIER' } });
+    const terminals: { user: typeof owner; sessionId: string }[] = [];
+    for (let i = 0; i < 20; i += 4) {
+      const batch = await Promise.all(Array.from({ length: 4 }, async (_, index) => {
+        const user = await actor();
+        const name = 'Caixa integrado ' + (i + index + 1);
+        await post(root, '/employees', { userId: user.id, name, access: { branchIds: [address.branchId], roleIds: [role.id] } });
+        const terminal = await post(pos, 'terminals', { name });
+        const opened = await post(pos, 'sessions', { terminalId: terminal.id, opening: '0' }, user);
+        return { user, sessionId: opened.id };
+      }));
+      terminals.push(...batch);
+    }
+    const concurrentReturn = await post(pos, salePath(mixed.id, 'returns'), { ...reason, sessionId: session.id,
+      items: [{ itemId: sold.items[0].id, quantity: '0.050', condition: 'SELLABLE' }] });
+    const concurrentCollection = await post(financeApi, 'receivables/' + title.id + '/settlements', {
+      installmentNumber: 1, accountId: bank.id, bankCategoryId: asset.id, cashDate: today, reference: 'CRED-CONCORRENTE', principal: '1',
+    });
+    const replica = await openReplica();
+    try {
+      if (financeLoadSeconds) {
+        // Sustained runs can exhaust the small inventory used by the functional scenario.
+        await post(local + '/inventory/', 'entries', { productId: item.id, quantity: '100', cost: '3',
+          justification: 'Estoque para o ensaio financeiro sustentado' });
+      }
+      for (const count of [1, 5, 10, 20]) {
+        takePosTimings();
+        if (posTimingsEnabled() && 'metrics' in replica) await replica.metrics();
+        const start = performance.now();
+        const other = count === 20 ? [
+          post(pos, 'returns/' + concurrentReturn.id + '/approve', reason, reviewerOfFinance),
+          post(financeApi, 'settlements/' + concurrentCollection.id + '/post', reason),
+          post(financeApi, 'external-receivables/' + mixed.id + '/' + card.id + '/settle',
+            { date: today, reference: 'OPERADORA-CONCORRENTE', gross: '0.40', fee: '0', description: 'Confirmado' }),
+        ] : [];
+        const [waves] = await Promise.all([Promise.all(terminals.slice(0, count).map(async ({ user, sessionId }, index) => {
+          const endpoint = index % 2 ? pos.replace(await app.getUrl(), replica.url) : pos;
+          const sales: { id: string; ms: number }[] = [];
+          do {
+            const at = performance.now();
+            const sale = await post<{ id: string; revision: number }>(endpoint, 'sales', {
+              sessionId, items: [{ productId: item.id, quantity: '0.010' }],
+            }, user);
+            await post(endpoint, salePath(sale.id, 'prepare'), { revision: sale.revision }, user);
+            await post(endpoint, salePath(sale.id, 'payments'), { kind: 'CASH', value: '0.20', tendered: '0.20' }, user);
+            await post(endpoint, salePath(sale.id, 'finalize'), { revision: sale.revision }, user);
+            sales.push({ id: sale.id, ms: performance.now() - at });
+          } while (performance.now() < start + financeLoadSeconds * 1000);
+          return sales;
+        })), Promise.all(other)]);
+        const completed = waves.flat();
+        const elapsedMs = performance.now() - start;
+        expect(completed.length).toBeGreaterThanOrEqual(count);
+        const events = await db.financialPosEvent.groupBy({ by: ['kind'], where: { ...address,
+          saleId: { in: completed.map((entry) => entry.id) } }, _count: true });
+        expect(events.find(({ kind }) => kind === 'SALE')?._count).toBe(completed.length);
+        expect(events.find(({ kind }) => kind === 'SALE_COST')?._count).toBe(completed.length);
+        const times = completed.map(({ ms }) => ms).sort((a, b) => a - b);
+        const p95Ms = times[Math.ceil(times.length * 0.95) - 1];
+        const salesPerSec = completed.length / (elapsedMs / 1000);
+        console.log('FINANCE_ACTIVE_LOAD ' + JSON.stringify({ cashiers: count, sales: completed.length,
+          p95Ms: Number(p95Ms.toFixed(1)), elapsedMs: Number(elapsedMs.toFixed(1)),
+          salesPerSec: Number(salesPerSec.toFixed(2)),
+          concurrentFinancialOperations: other.length }));
+        if (posTimingsEnabled()) console.log('FINANCE_ACTIVE_TIMINGS ' + JSON.stringify({
+          cashiers: count, local: takePosTimings(), remote: 'metrics' in replica ? await replica.metrics() : null,
+        }));
+        if (financeLoadSeconds) {
+          const saleIds = completed.map(({ id }) => id);
+          const [revenue] = await db.$queryRaw<{ sales: bigint; debits: string; credits: string }[]>`
+            SELECT count(DISTINCT e."sourceId") AS sales,
+              sum(l.amount) FILTER (WHERE l.side = 'DEBIT')::text AS debits,
+              sum(l.amount) FILTER (WHERE l.side = 'CREDIT')::text AS credits
+            FROM "FinancialPosEvent" e
+            JOIN "FinancialJournal" j ON (j."companyId", j."branchId", j.id) = (e."companyId", e."branchId", e."journalId")
+            JOIN "FinancialLine" l ON (l."companyId", l."branchId", l."journalId") = (j."companyId", j."branchId", j.id)
+            WHERE e."companyId" = ${address.companyId}::uuid AND e."branchId" = ${address.branchId}::uuid
+              AND e.kind = 'SALE' AND e."sourceId" = ANY(${saleIds}::uuid[]) AND j.sealed
+          `;
+          expect(revenue.sales).toBe(BigInt(completed.length));
+          expect(Number(revenue.debits) * 100).toBeCloseTo(completed.length * 20, 7);
+          expect(revenue.credits).toBe(revenue.debits);
+          if (count === 20) {
+            const [sample] = saleIds;
+            const paymentsPlan = await db.$queryRaw`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+              SELECT id, amount FROM "PosPayment" WHERE "companyId" = ${address.companyId}::uuid
+                AND "branchId" = ${address.branchId}::uuid AND "saleId" = ${sample}::uuid
+                AND state NOT IN ('REJECTED', 'REFUNDED')`;
+            const eventPlan = await db.$queryRaw`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+              SELECT "journalId" FROM "FinancialPosEvent" WHERE "companyId" = ${address.companyId}::uuid
+                AND "branchId" = ${address.branchId}::uuid AND kind = 'SALE' AND "sourceId" = ${sample}::uuid`;
+            console.log('FINANCE_ACTIVE_PLANS ' + JSON.stringify({ paymentsPlan, eventPlan }));
+          }
+          expect.soft(p95Ms, `P95 sustentado com ${count} caixas`).toBeLessThanOrEqual(3000);
+          expect.soft(salesPerSec, `Vazão sustentada com ${count} caixas`).toBeGreaterThanOrEqual(5);
+        }
+      }
+    } finally { await replica.close(); }
+    const cutBranch = await post(root, '/branches', { code: 'CORTE', name: 'Filial de carga', address: 'Endereço sintético' });
+    const branchRoot = root + '/branches/' + cutBranch.id;
+    const branchFinance = branchRoot + '/finance/';
+    const branchPos = branchRoot + '/pos/';
+    const scoped = { companyId: address.companyId, branchId: cutBranch.id };
+    const reviewerMembership = await db.membership.findUniqueOrThrow({
+      where: { companyId_userId: { companyId: address.companyId, userId: reviewerOfFinance.id } },
+    });
+    await db.memberBranch.create({ data: { ...scoped, membershipId: reviewerMembership.id } });
+    const operator = await actor();
+    await db.rolePermission.create({ data: { companyId: address.companyId, roleId: role.id, permissionKey: 'cash.supply' } });
+    await post(root, '/employees', { userId: operator.id, name: 'Operador da carga', access: { branchIds: [cutBranch.id], roleIds: [role.id] } });
+    const branchTerminal = await post(branchPos, 'terminals', { name: 'Terminal histórico' });
+    const historicalSession = await post(branchPos, 'sessions', { terminalId: branchTerminal.id, opening: '10' }, operator);
+    const bankProvider = await post(branchPos, 'payment-providers', {
+      code: 'HIST', name: 'Operadora histórica', merchantRef: 'FIL', terminalRef: 'TERM', methods: ['PIX'], brands: [],
+    });
+    const accountIds = await Promise.all([['CX-HIST', 'CASH'], ['COMP-HIST', 'CLEARING'], ['TRANS-HIST', 'IN_TRANSIT'], ['BANK-HIST', 'BANK']]
+      .map(([code, kind]) => post(branchFinance, 'accounts', { code, kind, name: code })));
+    const openingBranch = await post(branchFinance, 'journal', { description: 'Abertura auditada', competenceDate: today, cashDate: today, lines: [
+      { side: 'DEBIT', amount: '10', categoryId: asset.id, accountId: accountIds[0].id },
+      { side: 'CREDIT', amount: '10', categoryId: equity.id },
+    ] });
+    await post(branchFinance, 'pos-setup', { ...setup, openingJournalId: openingBranch.id, cashOpening: '10',
+      cashAccountId: accountIds[0].id, externalAccountId: accountIds[1].id, transitAccountId: accountIds[2].id, bankAccountId: accountIds[3].id });
+    const historicalAt = new Date(new Date(today + 'T00:00:00Z').getTime() - 86400000);
+    const legacy = await db.posSale.create({ data: { ...scoped, operatorId: operator.id, sessionId: historicalSession.id, customerId: holder.id,
+      number: 1, state: 'COMPLETED', completedAt: historicalAt, createdAt: historicalAt, cart: [], subtotal: '13', total: '13' } });
+    await db.posCreditObligation.create({ data: { ...scoped, saleId: legacy.id, customerId: holder.id, original: '10', dueDate: historicalAt, createdAt: historicalAt } });
+    const legacyPix = await db.posPayment.create({ data: { ...scoped, saleId: legacy.id, kind: 'PIX', state: 'MANUAL_CONFIRMED', amount: '3',
+      recordedById: operator.id, confirmedById: operator.id, confirmedAt: historicalAt, createdAt: historicalAt, providerId: bankProvider.id,
+      externalKey: randomUUID().replaceAll('-', '').repeat(2) } });
+    await post(branchFinance, 'pos-setup/backfill', undefined, reviewerOfFinance, 409);
+    const openingBatch = { equityCategoryId: equity.id, items: [
+      { kind: 'CREDIT', saleId: legacy.id, amount: '4', evidence: 'LEGADO-CRED-1' },
+      { kind: 'EXTERNAL', saleId: legacy.id, paymentId: legacyPix.id, amount: '2', evidence: 'LEGADO-PIX-1' },
+    ] };
+    expect(await post(branchFinance, 'pos-setup/opening', openingBatch)).toMatchObject({ imported: 2 });
+    expect(await post(branchFinance, 'pos-setup/opening', openingBatch)).toMatchObject({ imported: 0 });
+    await post(branchFinance, 'pos-setup/opening', { ...openingBatch, items: [{ ...openingBatch.items[0], amount: '5' }] }, ownerOfFinance, 409);
+    const tied = new Date(Date.now() - 150);
+    await db.posCashMovement.createMany({ data: Array.from({ length: 105 }, () => ({ ...scoped, sessionId: historicalSession.id,
+      actorId: operator.id, originId: randomUUID(), amount: '0.01', reason: 'Carga sintética', kind: 'SUPPLY', createdAt: tied })) });
+    await post(branchFinance, 'pos-setup/backfill', undefined, reviewerOfFinance);
+    await post(branchPos, 'sessions/' + historicalSession.id + '/supplies', { ...reason, value: '1' }, operator, 409);
+    const pageKey = randomUUID();
+    const projector = app.get(FinancialPosProjector);
+    const move = projector.movement.bind(projector);
+    const injected = vi.spyOn(projector, 'movement').mockImplementationOnce(async (...args) => {
+      await move(...args);
+      throw new Error('Falha sintética durante o lote de abertura.');
+    });
+    try {
+      await post(branchFinance, 'pos-setup/backfill/next', undefined, ownerOfFinance, 500, pageKey);
+    } finally { injected.mockRestore(); }
+    expect(await db.financialPosEvent.count({ where: scoped })).toBe(0);
+    expect((await db.financialPosBackfill.findUniqueOrThrow({ where: { companyId_branchId: scoped } })).processed).toBe(0);
+    expect(await post(branchFinance, 'pos-setup/backfill/next', undefined, ownerOfFinance, 201, pageKey)).toMatchObject({ total: 20, hasMore: true });
+    expect(await post(branchFinance, 'pos-setup/backfill/next', undefined, ownerOfFinance, 201, pageKey)).toMatchObject({ total: 20, hasMore: true });
+    await post(branchFinance, 'pos-setup/activate', reason, reviewerOfFinance, 409);
+    for (const total of [40, 60, 80, 100, 105]) {
+      expect(await post(branchFinance, 'pos-setup/backfill/next')).toMatchObject({ total, hasMore: total < 105 });
+    }
+    await post(branchFinance, 'pos-setup/activate', reason, reviewerOfFinance);
+    expect(await post(branchFinance, 'pos-setup/replay', {})).toMatchObject({ processed: 105 });
+    expect(await db.financialPosEvent.count({ where: { ...scoped, kind: 'CASH_MOVEMENT' } })).toBe(105);
+    expect(await db.financialPosEvent.count({ where: { ...scoped, kind: 'SALE' } })).toBe(0);
+    await post(branchFinance, 'external-receivables/' + legacy.id + '/' + legacyPix.id + '/settle',
+      { date: today, reference: 'PIX-LEGADO-LIQ', gross: '2', fee: '0', description: 'Saldo conciliado' });
+  }, 150_000 + financeLoadSeconds * 4000);
 });

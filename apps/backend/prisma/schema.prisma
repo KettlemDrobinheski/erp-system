@@ -9,6 +9,12 @@ datasource db {
 }
 
 model User {
+  financialPosConfigurations FinancialPosConfiguration[] @relation("FinancialPosConfiguredBy")
+  financialPosActivations FinancialPosConfiguration[] @relation("FinancialPosActivatedBy")
+  financialSettlementsRequested FinancialSettlement[] @relation("SettlementRequester")
+  financialSettlementsApproved FinancialSettlement[] @relation("SettlementApprover")
+  financialJournals FinancialJournal[]
+  financialCommands FinancialCommand[]
   posCashActors PosCashMovement[] @relation("PosCashActor")
   posCashApprovers PosCashMovement[] @relation("PosCashApprover")
   posWithdrawalRequests PosWithdrawal[] @relation("PosWithdrawalRequester")
@@ -75,6 +81,10 @@ enum RoleKind {
 }
 
 model Company {
+  financialCutover FinancialCutover?
+  financialCategories FinancialCategory[]
+  financialCostCenters FinancialCostCenter[]
+  financialCommands FinancialCommand[]
   customers Customer[]
   customerClassifications CustomerClassification[]
   customerCreditPolicy CustomerCreditPolicy?
@@ -104,6 +114,12 @@ model Company {
 }
 
 model Branch {
+  financialPosConfiguration FinancialPosConfiguration?
+  financialPosEvents FinancialPosEvent[]
+  financialTitles FinancialTitle[]
+  financialApprovalLimits FinancialApprovalLimit[]
+  financialAccounts FinancialAccount[]
+  financialJournals FinancialJournal[]
   posPaymentPolicy PosPaymentPolicy?
   posPaymentProviders PosPaymentProvider[]
   posPriceTiers PosPriceTier[]
@@ -139,6 +155,7 @@ model Branch {
 }
 
 model Membership {
+  financialApprovalLimits FinancialApprovalLimit[]
   companyId  String         @db.Uuid
   id         String         @default(uuid()) @db.Uuid
   userId     String         @db.Uuid
@@ -528,6 +545,7 @@ enum SupplierHistoryKind {
 }
 
 model Supplier {
+  financialTitles FinancialTitle[]
   companyId        String             @db.Uuid
   id               String             @default(uuid()) @db.Uuid
   company          Company            @relation(fields: [companyId], references: [id], onDelete: Restrict)
@@ -1144,6 +1162,7 @@ enum CustomerImportStatus {
 }
 
 model Customer {
+  financialTitles FinancialTitle[]
   posCreditReservations PosCreditReservation[]
   posCreditObligations PosCreditObligation[]
   posSales PosSale[]
@@ -1508,6 +1527,9 @@ enum PosSaleState {
 }
 
 model PosSale {
+  financialOpeningItems FinancialOpeningItem[]
+  financialCreditRefunds FinancialCreditRefund[]
+  financialEvents FinancialPosEvent[]
   returns PosReturn[]
   payments PosPayment[]
   creditReservation PosCreditReservation?
@@ -1680,6 +1702,7 @@ model PosPaymentFee {
 }
 
 model PosPayment {
+  financialReceivable FinancialExternalReceivable?
   refunds PosRefund[]
   companyId String @db.Uuid
   branchId String @db.Uuid
@@ -1766,6 +1789,7 @@ model PosCreditReservation {
 }
 
 model PosCreditObligation {
+  financialTitle FinancialTitle?
   companyId String @db.Uuid
   branchId String @db.Uuid
   saleId String @db.Uuid
@@ -1924,6 +1948,7 @@ model PosCashReview {
 }
 
 model PosReturn {
+  financialCreditRefund FinancialCreditRefund?
   companyId String @db.Uuid
   branchId String @db.Uuid
   id String @default(uuid()) @db.Uuid
@@ -2005,4 +2030,508 @@ model PosRefund {
   @@id([companyId,branchId,id])
   @@unique([companyId,externalKey])
   @@index([companyId,branchId,saleId,paymentId])
+}
+
+enum FinancialNature {
+  ASSET
+  LIABILITY
+  EQUITY
+  REVENUE
+  EXPENSE
+}
+
+enum FinancialAccountKind {
+  CASH
+  BANK
+  CLEARING
+  IN_TRANSIT
+}
+
+enum FinancialSide {
+  DEBIT
+  CREDIT
+}
+
+model FinancialCutover {
+  companyId String @id @db.Uuid
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  cutoverDate DateTime @db.Date
+}
+
+model FinancialCategory {
+  financialOpeningItems FinancialOpeningItem[]
+  transfers FinancialTransfer[]
+  titleControls FinancialTitle[]
+  settlementBankCategories FinancialSettlement[] @relation("SettlementBankCategory")
+  settlementSurchargeCategories FinancialSettlement[] @relation("SettlementSurchargeCategory")
+  settlementDiscountCategories FinancialSettlement[] @relation("SettlementDiscountCategory")
+  companyId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code String @db.VarChar(32)
+  name String @db.VarChar(120)
+  nature FinancialNature
+  postable Boolean
+  parentId String? @db.Uuid
+  parent FinancialCategory? @relation("FinancialCategoryTree", fields: [companyId, parentId], references: [companyId, id], onDelete: Restrict)
+  children FinancialCategory[] @relation("FinancialCategoryTree")
+  lines FinancialLine[]
+
+  @@id([companyId, id])
+  @@unique([companyId, code])
+  @@index([companyId, parentId])
+}
+
+model FinancialCostCenter {
+  companyId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code String @db.VarChar(32)
+  name String @db.VarChar(120)
+  lines FinancialLine[]
+
+  @@id([companyId, id])
+  @@unique([companyId, code])
+}
+
+model FinancialAccount {
+  outgoingTransfers FinancialTransfer[] @relation("TransferSourceAccount")
+  transitTransfers FinancialTransfer[] @relation("TransferTransitAccount")
+  incomingTransfers FinancialTransfer[] @relation("TransferDestinationAccount")
+  evidence FinancialEvidence[]
+  financialSettlements FinancialSettlement[]
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  branch Branch @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  code String @db.VarChar(32)
+  name String @db.VarChar(120)
+  kind FinancialAccountKind
+  lines FinancialLine[]
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, code])
+}
+
+model FinancialJournal {
+  importedOpening FinancialOpeningItem?
+  creditRefundAction FinancialCreditRefundAction?
+  financialPosEvent FinancialPosEvent?
+  financialPosOpening FinancialPosConfiguration?
+  financialExternalReceipt FinancialExternalReceipt?
+  transferDispatch FinancialTransfer? @relation("TransferDispatchJournal")
+  transferArrival FinancialTransfer? @relation("TransferArrivalJournal")
+  financialTitle FinancialTitle?
+  financialSettlement FinancialSettlement?
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  branch Branch @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  actorId String @db.Uuid
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  competenceDate DateTime @db.Date
+  cashDate DateTime? @db.Date
+  description String @db.VarChar(240)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  sealed Boolean @default(false)
+  reversalOfId String? @db.Uuid
+  reversalOf FinancialJournal? @relation("FinancialReversal", fields: [companyId, branchId, reversalOfId], references: [companyId, branchId, id], onDelete: Restrict)
+  reversal FinancialJournal? @relation("FinancialReversal")
+  lines FinancialLine[]
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, reversalOfId])
+  @@index([companyId, branchId, competenceDate, id])
+  @@index([companyId, branchId, cashDate, id])
+}
+
+model FinancialLine {
+  financialMatches FinancialMatch[]
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  journalId String @db.Uuid
+  number Int
+  journal FinancialJournal @relation(fields: [companyId, branchId, journalId], references: [companyId, branchId, id], onDelete: Restrict)
+  categoryId String @db.Uuid
+  category FinancialCategory @relation(fields: [companyId, categoryId], references: [companyId, id], onDelete: Restrict)
+  costCenterId String? @db.Uuid
+  costCenter FinancialCostCenter? @relation(fields: [companyId, costCenterId], references: [companyId, id], onDelete: Restrict)
+  accountId String? @db.Uuid
+  account FinancialAccount? @relation(fields: [companyId, branchId, accountId], references: [companyId, branchId, id], onDelete: Restrict)
+  side FinancialSide
+  amount Decimal @db.Decimal(18,2)
+
+  @@id([companyId, branchId, journalId, number])
+  @@index([companyId, categoryId])
+  @@index([companyId, costCenterId])
+  @@index([companyId, branchId, accountId])
+}
+
+model FinancialCommand {
+  companyId String @db.Uuid
+  key String @db.VarChar(80)
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  actorId String @db.Uuid
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  fingerprint String @db.Char(64)
+  result Json
+
+  @@id([companyId, key])
+}
+
+enum FinancialTitleKind {
+  PAYABLE
+  RECEIVABLE
+}
+
+enum FinancialSettlementState {
+  REQUESTED
+  APPROVED
+  POSTED
+  REVERSED
+  CANCELLED
+}
+
+model FinancialTitle {
+  posCreditSaleId String? @db.Uuid
+  posCreditObligation PosCreditObligation? @relation(fields: [companyId, branchId, posCreditSaleId], references: [companyId, branchId, saleId], onDelete: Restrict)
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  branch Branch @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  kind FinancialTitleKind
+  customerId String? @db.Uuid
+  customer Customer? @relation(fields: [companyId, customerId], references: [companyId, id], onDelete: Restrict)
+  supplierId String? @db.Uuid
+  supplier Supplier? @relation(fields: [companyId, supplierId], references: [companyId, id], onDelete: Restrict)
+  reference String @db.VarChar(80)
+  description String @db.VarChar(240)
+  amount Decimal @db.Decimal(18,2)
+  controlCategoryId String @db.Uuid
+  controlCategory FinancialCategory @relation(fields: [companyId, controlCategoryId], references: [companyId, id], onDelete: Restrict)
+  journalId String @db.Uuid
+  journal FinancialJournal @relation(fields: [companyId, branchId, journalId], references: [companyId, branchId, id], onDelete: Restrict)
+  cancelledAt DateTime? @db.Timestamptz(3)
+  installments FinancialInstallment[]
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, kind, reference])
+  @@unique([companyId, branchId, posCreditSaleId])
+  @@unique([companyId, branchId, journalId])
+  @@index([companyId, customerId])
+  @@index([companyId, supplierId])
+}
+
+model FinancialInstallment {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  titleId String @db.Uuid
+  number Int
+  title FinancialTitle @relation(fields: [companyId, branchId, titleId], references: [companyId, branchId, id], onDelete: Restrict)
+  dueDate DateTime @db.Date
+  principal Decimal @db.Decimal(18,2)
+  settlements FinancialSettlement[]
+
+  @@id([companyId, branchId, titleId, number])
+  @@index([companyId, branchId, dueDate])
+}
+
+model FinancialApprovalLimit {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  branch Branch @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  membershipId String @db.Uuid
+  membership Membership @relation(fields: [companyId, membershipId], references: [companyId,id], onDelete: Restrict)
+  maximum Decimal @db.Decimal(18,2)
+
+  @@id([companyId, branchId, membershipId])
+}
+
+model FinancialSettlement {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  titleId String @db.Uuid
+  installmentNumber Int
+  installment FinancialInstallment @relation(fields: [companyId, branchId, titleId, installmentNumber], references: [companyId, branchId, titleId, number], onDelete: Restrict)
+  accountId String @db.Uuid
+  account FinancialAccount @relation(fields: [companyId, branchId, accountId], references: [companyId, branchId, id], onDelete: Restrict)
+  bankCategoryId String @db.Uuid
+  bankCategory FinancialCategory @relation("SettlementBankCategory", fields: [companyId, bankCategoryId], references: [companyId, id], onDelete: Restrict)
+  surchargeCategoryId String? @db.Uuid
+  surchargeCategory FinancialCategory? @relation("SettlementSurchargeCategory", fields: [companyId, surchargeCategoryId], references: [companyId, id], onDelete: Restrict)
+  discountCategoryId String? @db.Uuid
+  discountCategory FinancialCategory? @relation("SettlementDiscountCategory", fields: [companyId, discountCategoryId], references: [companyId, id], onDelete: Restrict)
+  reference String @db.VarChar(80)
+  principal Decimal @db.Decimal(18,2)
+  interest Decimal @default(0) @db.Decimal(18,2)
+  penalty Decimal @default(0) @db.Decimal(18,2)
+  discount Decimal @default(0) @db.Decimal(18,2)
+  cashDate DateTime @db.Date
+  state FinancialSettlementState @default(REQUESTED)
+  requestedById String @db.Uuid
+  requestedBy User @relation("SettlementRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+  approvedById String? @db.Uuid
+  approvedBy User? @relation("SettlementApprover", fields: [approvedById], references: [id], onDelete: Restrict)
+  journalId String? @db.Uuid
+  journal FinancialJournal? @relation(fields: [companyId, branchId, journalId], references: [companyId, branchId, id], onDelete: Restrict)
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, accountId, reference])
+  @@unique([companyId, branchId, journalId])
+  @@index([companyId, branchId, titleId, installmentNumber, state])
+}
+
+enum FinancialTransferState {
+  IN_TRANSIT
+  CONFIRMED
+  REVERSED
+}
+
+model FinancialTransfer {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  reference String @db.VarChar(80)
+  amount Decimal @db.Decimal(18,2)
+  categoryId String @db.Uuid
+  category FinancialCategory @relation(fields: [companyId, categoryId], references: [companyId, id], onDelete: Restrict)
+  sourceAccountId String @db.Uuid
+  sourceAccount FinancialAccount @relation("TransferSourceAccount", fields: [companyId, branchId, sourceAccountId], references: [companyId, branchId, id], onDelete: Restrict)
+  transitAccountId String @db.Uuid
+  transitAccount FinancialAccount @relation("TransferTransitAccount", fields: [companyId, branchId, transitAccountId], references: [companyId, branchId, id], onDelete: Restrict)
+  destinationAccountId String @db.Uuid
+  destinationAccount FinancialAccount @relation("TransferDestinationAccount", fields: [companyId, branchId, destinationAccountId], references: [companyId, branchId, id], onDelete: Restrict)
+  dispatchJournalId String @db.Uuid
+  dispatchJournal FinancialJournal @relation("TransferDispatchJournal", fields: [companyId, branchId, dispatchJournalId], references: [companyId, branchId, id], onDelete: Restrict)
+  arrivalJournalId String? @db.Uuid
+  arrivalJournal FinancialJournal? @relation("TransferArrivalJournal", fields: [companyId, branchId, arrivalJournalId], references: [companyId, branchId, id], onDelete: Restrict)
+  state FinancialTransferState @default(IN_TRANSIT)
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, reference])
+  @@unique([companyId, branchId, dispatchJournalId])
+  @@unique([companyId, branchId, arrivalJournalId])
+  @@index([companyId, branchId, state])
+}
+
+model FinancialEvidence {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  accountId String @db.Uuid
+  account FinancialAccount @relation(fields: [companyId, branchId, accountId], references: [companyId, branchId, id], onDelete: Restrict)
+  reference String @db.VarChar(80)
+  valueDate DateTime @db.Date
+  side FinancialSide
+  amount Decimal @db.Decimal(18,2)
+  description String @db.VarChar(240)
+  matches FinancialMatch[]
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, accountId, reference])
+  @@index([companyId, branchId, accountId, valueDate])
+}
+
+model FinancialMatch {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  evidenceId String @db.Uuid
+  evidence FinancialEvidence @relation(fields: [companyId, branchId, evidenceId], references: [companyId, branchId, id], onDelete: Restrict)
+  journalId String @db.Uuid
+  lineNumber Int
+  line FinancialLine @relation(fields: [companyId, branchId, journalId, lineNumber], references: [companyId, branchId, journalId, number], onDelete: Restrict)
+  amount Decimal @db.Decimal(18,2)
+  reversalOfId String? @db.Uuid
+  reversalOf FinancialMatch? @relation("FinancialMatchReversal", fields: [companyId, branchId, reversalOfId], references: [companyId, branchId, id], onDelete: Restrict)
+  reversal FinancialMatch? @relation("FinancialMatchReversal")
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, reversalOfId])
+  @@index([companyId, branchId, evidenceId])
+  @@index([companyId, branchId, journalId, lineNumber])
+}
+
+enum FinancialPosEventKind {
+  SALE
+  SALE_COST
+  RETURN
+  RETURN_COST
+  CASH_MOVEMENT
+  EXTERNAL_REFUND
+}
+
+model FinancialPosConfiguration {
+  backfill FinancialPosBackfill?
+  openingItems FinancialOpeningItem[]
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  branch Branch @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  settings Json
+  openingJournalId String @db.Uuid
+  openingJournal FinancialJournal @relation(fields: [companyId, branchId, openingJournalId], references: [companyId, branchId, id], onDelete: Restrict)
+  configuredById String @db.Uuid
+  configuredBy User @relation("FinancialPosConfiguredBy", fields: [configuredById], references: [id], onDelete: Restrict)
+  activatedById String? @db.Uuid
+  activatedBy User? @relation("FinancialPosActivatedBy", fields: [activatedById], references: [id], onDelete: Restrict)
+  activatedAt DateTime? @db.Timestamptz(3)
+
+  @@id([companyId, branchId])
+  @@unique([companyId, branchId, openingJournalId])
+}
+
+model FinancialPosEvent {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  branch Branch @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  kind FinancialPosEventKind
+  sourceId String @db.Uuid
+  saleId String? @db.Uuid
+  sale PosSale? @relation(fields: [companyId, branchId, saleId], references: [companyId, branchId, id], onDelete: Restrict)
+  creditReduction Decimal? @db.Decimal(18,2)
+  rawCost Decimal? @db.Decimal(26,8)
+  occurredAt DateTime @db.Timestamptz(3)
+  journalId String? @db.Uuid
+  journal FinancialJournal? @relation(fields: [companyId, branchId, journalId], references: [companyId, branchId, id], onDelete: Restrict)
+  incomplete Boolean @default(false)
+
+  @@id([companyId, branchId, kind, sourceId])
+  @@unique([companyId, branchId, journalId])
+  @@index([companyId, branchId, occurredAt])
+  @@index([companyId, branchId, saleId, kind])
+}
+
+model FinancialExternalReceivable {
+  offsetsFrom FinancialExternalOffset[] @relation("ExternalOffsetSource")
+  offsetsTo FinancialExternalOffset[] @relation("ExternalOffsetTarget")
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  saleId String @db.Uuid
+  paymentId String @db.Uuid
+  payment PosPayment @relation(fields: [companyId, branchId, saleId, paymentId], references: [companyId, branchId, saleId, id], onDelete: Restrict)
+  expectedDate DateTime? @db.Date
+  gross Decimal @db.Decimal(18,2)
+  receipts FinancialExternalReceipt[]
+
+  @@id([companyId, branchId, saleId, paymentId])
+  @@index([companyId, branchId, expectedDate])
+}
+
+model FinancialExternalReceipt {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  saleId String @db.Uuid
+  paymentId String @db.Uuid
+  receivable FinancialExternalReceivable @relation(fields: [companyId, branchId, saleId, paymentId], references: [companyId, branchId, saleId, paymentId], onDelete: Restrict)
+  reference String @db.VarChar(80)
+  gross Decimal @db.Decimal(18,2)
+  fee Decimal @db.Decimal(18,2)
+  journalId String @db.Uuid
+  journal FinancialJournal @relation(fields: [companyId, branchId, journalId], references: [companyId, branchId, id], onDelete: Restrict)
+  reversedAt DateTime? @db.Timestamptz(3)
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, reference])
+  @@unique([companyId, branchId, journalId])
+  @@index([companyId, branchId, saleId, paymentId])
+}
+
+enum FinancialOpeningKind {
+  CREDIT
+  EXTERNAL
+}
+
+enum FinancialCreditRefundActionKind {
+  PAYOUT
+  REALLOCATION
+}
+
+model FinancialPosBackfill {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  configuration FinancialPosConfiguration @relation(fields: [companyId, branchId], references: [companyId, branchId], onDelete: Restrict)
+  cursorAt DateTime? @db.Timestamptz(3)
+  cursorRank Int?
+  cursorId String? @db.Uuid
+  processed Int @default(0)
+  startedAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([companyId, branchId])
+}
+
+model FinancialOpeningItem {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  configuration FinancialPosConfiguration @relation(fields: [companyId, branchId], references: [companyId, branchId], onDelete: Restrict)
+  kind FinancialOpeningKind
+  sourceId String @db.Uuid
+  saleId String @db.Uuid
+  sale PosSale @relation(fields: [companyId, branchId, saleId], references: [companyId, branchId, id], onDelete: Restrict)
+  amount Decimal @db.Decimal(18,2)
+  evidence String @db.VarChar(80)
+  equityCategoryId String @db.Uuid
+  equityCategory FinancialCategory @relation(fields: [companyId, equityCategoryId], references: [companyId, id], onDelete: Restrict)
+  journalId String? @db.Uuid
+  journal FinancialJournal? @relation(fields: [companyId, branchId, journalId], references: [companyId, branchId, id], onDelete: Restrict)
+
+  @@id([companyId, branchId, kind, sourceId])
+  @@unique([companyId, branchId, journalId])
+}
+
+model FinancialCreditRefund {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  returnId String @db.Uuid
+  returned PosReturn @relation(fields: [companyId, branchId, returnId], references: [companyId, branchId, id], onDelete: Restrict)
+  saleId String @db.Uuid
+  sale PosSale @relation(fields: [companyId, branchId, saleId], references: [companyId, branchId, id], onDelete: Restrict)
+  amount Decimal @db.Decimal(18,2)
+  actions FinancialCreditRefundAction[]
+
+  @@id([companyId, branchId, returnId])
+  @@index([companyId, branchId, saleId])
+}
+
+model FinancialCreditRefundAction {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  returnId String @db.Uuid
+  refund FinancialCreditRefund @relation(fields: [companyId, branchId, returnId], references: [companyId, branchId, returnId], onDelete: Restrict)
+  kind FinancialCreditRefundActionKind
+  amount Decimal @db.Decimal(18,2)
+  reference String @db.VarChar(80)
+  journalId String @db.Uuid
+  journal FinancialJournal @relation(fields: [companyId, branchId, journalId], references: [companyId, branchId, id], onDelete: Restrict)
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, journalId])
+  @@unique([companyId, branchId, kind, reference])
+  @@index([companyId, branchId, returnId])
+}
+
+model FinancialExternalOffset {
+  companyId String @db.Uuid
+  branchId String @db.Uuid
+  id String @default(uuid()) @db.Uuid
+  sourceSaleId String @db.Uuid
+  sourcePaymentId String @db.Uuid
+  source FinancialExternalReceivable @relation("ExternalOffsetSource", fields: [companyId, branchId, sourceSaleId, sourcePaymentId], references: [companyId, branchId, saleId, paymentId], onDelete: Restrict)
+  targetSaleId String @db.Uuid
+  targetPaymentId String @db.Uuid
+  target FinancialExternalReceivable @relation("ExternalOffsetTarget", fields: [companyId, branchId, targetSaleId, targetPaymentId], references: [companyId, branchId, saleId, paymentId], onDelete: Restrict)
+  amount Decimal @db.Decimal(18,2)
+  reference String @db.VarChar(80)
+  reversalOfId String? @db.Uuid
+  reversalOf FinancialExternalOffset? @relation("ExternalOffsetReversal", fields: [companyId, branchId, reversalOfId], references: [companyId, branchId, id], onDelete: Restrict)
+  reversal FinancialExternalOffset? @relation("ExternalOffsetReversal")
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, reference])
+  @@unique([companyId, branchId, reversalOfId])
+  @@index([companyId, branchId, sourceSaleId, sourcePaymentId])
+  @@index([companyId, branchId, targetSaleId, targetPaymentId])
 }
