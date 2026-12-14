@@ -1,13 +1,13 @@
 import { measurePos } from './timings';
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
-import type { PosPaymentKind, PosPayment, PosSale, PosSaleItem } from '../generated/prisma/client';
+import type { PosPaymentKind, PosPayment, PosSale, PosSaleItem, Prisma } from '../generated/prisma/client';
 import { Decimal, pageOf } from '../products/values';
 import { actor, localKey, posAudit, PosScope, scopeKey, sensitivePaymentReference, session, type Db, type PosContext } from './context';
-import { creditKey, dueDate, PosCreditService } from './credit.service';
+import { dueDate, PosCreditService } from './credit.service';
 import type { ReasonDto } from './dto';
 import type { ConfirmDto, FeeDto, PaymentDto, PaymentPolicyDto, ProviderDto } from './payment.dto';
-import { cents, distribute, getSale, saleOperator, saleView, PosSalesService } from './sales.service';
+import { cents, distribute, getSale, saleView, PosSalesService } from './sales.service';
 import type { RevisionDto } from './sales.dto';
 import type { PageQuery } from '../products/dto';
 import { PosStockService } from './stock.service';
@@ -112,7 +112,7 @@ export class PosPaymentsService {
       const sale = await this.scope.lockOperatorSale(db, current, id);
       if (sale.state !== 'DRAFT' || sale.revision !== input.revision) throw new ConflictException('Revisão indisponível.');
       const expired = await db.posSale.findMany({ where: { ...scopeKey(current), state: 'PAYMENT_PENDING', preparedUntil: { lte: new Date() } },
-        take: 4, orderBy: { preparedUntil: 'asc' } });
+        take: 4, orderBy: { preparedUntil: 'asc' }, select: { id: true } });
       for (const item of expired) {
         await this.scope.lockSale(db, current, item.id);
         await this.expire(db, current, item);
@@ -121,7 +121,7 @@ export class PosPaymentsService {
       const { items, activeProducts } = await this.sales.verifyPrices(db, current, sale);
       await measurePos('pos.stock.reserve', () => this.stock.reserve(db, current, id, items, activeProducts));
       const preparedUntil = new Date(Math.min(Date.now() + reservedMs, sale.approvalUntil?.getTime() ?? Infinity));
-      await db.posSale.update({ where: localKey(current, id), data: { state: 'PAYMENT_PENDING', preparedUntil } });
+      await db.posSale.update({ where: localKey(current, id), data: { state: 'PAYMENT_PENDING', preparedUntil }, select: { id: true } });
       await posAudit(db, current, 'PosSale', id, 'sale.prepared', { revision: sale.revision, total: sale.total.toFixed(2) });
       return { id, state: 'PAYMENT_PENDING', preparedUntil: preparedUntil.toISOString() };
     }, 'stock');
@@ -138,28 +138,44 @@ export class PosPaymentsService {
 
   add(ctx: PosContext, id: string, input: PaymentDto, key?: string) {
     return this.scope.recordPayment(ctx, id, key, input, async (db, current, sale) => {
-      const terminal = await saleOperator(db, current, sale);
       this.ready(sale);
-      const settings = await paymentPolicy(db, current);
+      const scope = scopeKey(current);
+      // Uma nova instrução após FOR UPDATE enxerga pagamentos confirmados durante a espera.
+      const [summary] = await db.$queryRaw<{
+        enabled: PosPaymentKind[] | null; vouchers: string[] | null; maxInstallments: number | null;
+        minimumInstallment: Prisma.Decimal | null; count: number; paid: Prisma.Decimal; voucher: Prisma.Decimal;
+      }[]>`
+        WITH target AS (SELECT ${scope.companyId}::uuid AS "companyId", ${scope.branchId}::uuid AS "branchId", ${id}::uuid AS "saleId")
+        SELECT policy.enabled::text[], policy.vouchers, policy."maxInstallments", policy."minimumInstallment",
+          totals.count, totals.paid + coalesce(cr.amount, 0) AS paid, totals.voucher
+        FROM target t
+        LEFT JOIN "PosPaymentPolicy" policy USING ("companyId", "branchId")
+        LEFT JOIN "PosCreditReservation" cr ON (cr."companyId", cr."branchId", cr."saleId") = (t."companyId", t."branchId", t."saleId")
+          AND cr."releasedAt" IS NULL AND cr."consumedAt" IS NULL
+        CROSS JOIN LATERAL (
+          SELECT count(*)::int AS count, coalesce(sum(amount), 0) AS paid,
+            coalesce(sum(amount) FILTER (WHERE kind::text = ANY(${voucherKinds}::text[])), 0) AS voucher
+          FROM "PosPayment" p
+          WHERE (p."companyId", p."branchId", p."saleId") = (t."companyId", t."branchId", t."saleId")
+            AND p.state IN ('PENDING', 'INTERNAL', 'MANUAL_CONFIRMED')
+        ) totals`;
+      const settings = {
+        enabled: summary.enabled ?? defaults.enabled, vouchers: summary.vouchers ?? defaults.vouchers,
+        maxInstallments: summary.maxInstallments ?? defaults.maxInstallments,
+        minimumInstallment: summary.minimumInstallment ?? defaults.minimumInstallment,
+      };
       if (input.kind === 'STORE_CREDIT') throw new BadRequestException('Use a confirmação individual do crediário.');
       if (!settings.enabled.includes(input.kind)) throw new ForbiddenException('Forma de pagamento desabilitada.');
       const amount = new Decimal(input.value);
       if (amount.lte(0)) throw new BadRequestException('Pagamento deve ser positivo.');
-      const scope = scopeKey(current);
-      const paid = await db.posPayment.findMany({ where: { ...scope, saleId: id, state: { in: ['PENDING', 'INTERNAL', 'MANUAL_CONFIRMED'] } },
-        select: { kind: true, amount: true } });
-      if (paid.length >= 12) throw new ConflictException('Limite de pagamentos atingido.');
-      const store = await db.posCreditReservation.findUnique({ where: creditKey(current, id),
-        select: { releasedAt: true, consumedAt: true, amount: true } });
-      const credit = store && !store.releasedAt && !store.consumedAt ? store.amount : zero;
-      if (paid.reduce((sum, payment) => sum.plus(payment.amount), credit).plus(amount).gt(sale.total)) {
+      if (summary.count >= 12) throw new ConflictException('Limite de pagamentos atingido.');
+      if (summary.paid.plus(amount).gt(sale.total)) {
         throw new ConflictException('Pagamentos excedem o total.');
       }
       if (voucherKinds.includes(input.kind)) {
         const rows = await db.posSaleItem.findMany({ where: { ...scope, saleId: id }, select: { productId: true, total: true } });
         const eligible = rows.filter((line) => settings.vouchers.includes(line.productId)).reduce((sum, row) => sum.plus(row.total), zero);
-        const existing = paid.filter((p) => voucherKinds.includes(p.kind)).reduce((sum, p) => sum.plus(p.amount), zero);
-        if (existing.plus(amount).gt(eligible)) throw new ConflictException('Produtos sem elegibilidade para vale.');
+        if (summary.voucher.plus(amount).gt(eligible)) throw new ConflictException('Produtos sem elegibilidade para vale.');
       }
       const tendered = input.tendered === undefined ? null : new Decimal(input.tendered);
       const isCash = input.kind === 'CASH';
@@ -173,7 +189,7 @@ export class PosPaymentsService {
         throw new BadRequestException('Parcelamento incompatível com a política.');
       }
       const provider = input.providerId ? await db.posPaymentProvider.findUnique({ where: localKey(current, input.providerId) }) : null;
-      if (!isCash && (!provider?.active || !provider.methods.includes(input.kind) || provider.terminalId && provider.terminalId !== terminal.terminalId
+      if (!isCash && (!provider?.active || !provider.methods.includes(input.kind) || provider.terminalId && provider.terminalId !== sale.terminalId
         || input.brand && !provider.brands.includes(input.brand) || ['DEBIT', 'CREDIT', 'CREDIT_INSTALLMENT'].includes(input.kind) && !input.brand)) {
         throw new BadRequestException('Operadora, equipamento ou bandeira indisponível.');
       }
@@ -295,7 +311,7 @@ export class PosPaymentsService {
     });
   }
 
-  async expire(db: Db, ctx: PosContext, sale: PosSale) {
+  async expire(db: Db, ctx: PosContext, sale: Pick<PosSale, 'id'>) {
     await this.stock.release(db, ctx, sale.id);
     await db.posCreditReservation.updateMany({ where: { ...scopeKey(ctx), saleId: sale.id, consumedAt: null, releasedAt: null }, data: { releasedAt: new Date() } });
     const held = await db.posPayment.count({ where: { ...scopeKey(ctx), saleId: sale.id, state: { in: [...externalLive] } } });

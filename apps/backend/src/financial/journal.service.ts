@@ -1,4 +1,5 @@
 import { measurePos } from '../pos/timings';
+import { randomUUID } from 'node:crypto';
 import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type { FinancialLine, Prisma } from '../generated/prisma/client';
 import type { TenantContext } from '../organization/authorization';
@@ -46,16 +47,16 @@ export class FinancialJournalService {
     const address = { companyId: tenant.companyId, branchId };
     return this.scope.write(tenant, 'finance.journal.reverse', key,
       { action: 'finance.journal.reverse', payload: { id, ...input }, branchId, entity: 'FinancialJournal' }, async (tx) => {
-        const source = await tx.financialJournal.findUnique({
-          where: { companyId_branchId_id: { ...address, id } },
-          select: { financialTitle: { select: { id: true } }, financialSettlement: { select: { id: true } },
-            transferDispatch: { select: { id: true } }, transferArrival: { select: { id: true } },
-            financialPosEvent: { select: { sourceId: true } }, financialPosOpening: { select: { branchId: true } },
-            financialExternalReceipt: { select: { id: true } }, importedOpening: { select: { sourceId: true } },
-            creditRefundAction: { select: { id: true } } },
+        const source = await tx.financialJournal.findFirst({
+          where: { ...address, id, OR: [
+            { financialTitle: { isNot: null } }, { financialSettlement: { isNot: null } },
+            { transferDispatch: { isNot: null } }, { transferArrival: { isNot: null } },
+            { financialPosEvent: { isNot: null } }, { financialPosOpening: { isNot: null } },
+            { financialExternalReceipt: { isNot: null } }, { importedOpening: { isNot: null } },
+            { creditRefundAction: { isNot: null } },
+          ] }, select: { id: true },
         });
-        if (source?.financialTitle || source?.financialSettlement || source?.transferDispatch || source?.transferArrival
-          || source?.financialPosEvent || source?.financialPosOpening || source?.financialExternalReceipt || source?.importedOpening || source?.creditRefundAction) {
+        if (source) {
           throw new ConflictException('Use a operação de estorno da origem financeira.');
         }
         return this.reverseWithin(tx, address, tenant.actor.user.id, id, input);
@@ -73,6 +74,35 @@ export class FinancialJournalService {
     assertBalanced(lines);
     return this.persist(tx, address, actorId, financialDate(input.competenceDate),
       input.cashDate ? financialDate(input.cashDate) : null, input.description, lines);
+  }
+
+  async postSale(tx: Prisma.TransactionClient, address: Address, actorId: string, date: string, cash: boolean,
+    revenue: Omit<Line, 'number'>[], cost: Omit<Line, 'number'>[]) {
+    const competenceDate = financialDate(date);
+    const entries = [revenue, cost].map((lines, index) => {
+      const active = lines.filter((line) => line.amount.gt(0));
+      if (!active.length) return null;
+      assertBalanced(active);
+      const id = randomUUID();
+      return {
+        header: { ...address, actorId, id, competenceDate, cashDate: index === 0 && cash ? competenceDate : null,
+          description: index === 0 ? 'Receita de venda PDV' : 'CMV de venda PDV' },
+        lines: active.map((line, i) => ({ ...address, journalId: id, number: i + 1, ...line })),
+      };
+    });
+    const journals = entries.filter((entry) => entry !== null);
+    if (journals.length) {
+      // Os gatilhos exigem cabeçalhos abertos antes das partidas e selagem posterior.
+      const headers = journals.map((journal) => journal.header);
+      const lines = journals.flatMap((journal) => journal.lines);
+      await measurePos('finance.journal.create', () => tx.financialJournal.createMany({ data: headers }));
+      await measurePos('finance.lines.create', () => tx.financialLine.createMany({ data: lines }));
+      const sealed = await measurePos('finance.journal.seal', () => tx.financialJournal.updateMany({
+        where: { ...address, id: { in: headers.map(({ id }) => id) }, sealed: false }, data: { sealed: true },
+      }));
+      if (sealed.count !== headers.length) throw new ConflictException('Selagem financeira incompleta.');
+    }
+    return { journalId: entries[0]?.header.id ?? null, costJournal: entries[1]?.header.id ?? null };
   }
 
   async reverseWithin(tx: Prisma.TransactionClient, address: Address, actorId: string, id: string, input: JournalDatesDto) {

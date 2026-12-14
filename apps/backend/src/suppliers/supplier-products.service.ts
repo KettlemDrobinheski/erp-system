@@ -80,11 +80,12 @@ export class SupplierProductsService {
       const { unitId, supplierCode, preferred } = input;
       const commercial = this.commercialPatch(current, input);
       if (preferred) await this.clearPreferred(tx, current, supplierId, productId);
-      const link = await tx.supplierProduct.create({
+      await tx.supplierProduct.create({
         data: { companyId, supplierId, productId, unitId, conversionUnitId,
           baseUnitRefId: conversionUnitId ? null : unitId, supplierCode, preferred, ...commercial },
-        select: linkSelect,
+        select: { productId: true },
       });
+      const link = await this.findLink(tx, companyId, supplierId, productId);
       await recordSupplierChange(tx, current, { supplierId, productId, kind: 'PRODUCT', action: 'supplier.product.linked',
         details: { unitId, preferred: link.preferred } });
       if (input.minimumQuantity !== undefined || input.leadDays !== undefined) {
@@ -109,11 +110,12 @@ export class SupplierProductsService {
       const conversionUnitId = await this.validateUnit(tx, companyId, productId, product.baseUnitId, nextUnitId);
       const commercial = this.commercialPatch(current, input);
       if (preferred && !old.preferred) await this.clearPreferred(tx, current, supplierId, productId);
-      const link = await tx.supplierProduct.update({
+      await tx.supplierProduct.update({
         where: { companyId_supplierId_productId: { companyId, supplierId, productId } },
         data: { unitId, conversionUnitId, baseUnitRefId: conversionUnitId ? null : nextUnitId,
-          supplierCode, preferred, ...commercial }, select: linkSelect,
+          supplierCode, preferred, ...commercial }, select: { productId: true },
       });
+      const link = await this.findLink(tx, companyId, supplierId, productId);
       const fields = Object.keys(input).filter((key) => key !== 'minimumQuantity' && key !== 'leadDays');
       if (fields.length) await recordSupplierChange(tx, current, {
         supplierId, productId, kind: 'PRODUCT', action: 'supplier.product.updated', fields,
@@ -177,11 +179,29 @@ export class SupplierProductsService {
   }
 
   private async findLink(db: Prisma.TransactionClient, companyId: string, supplierId: string, productId: string) {
-    const row = await db.supplierProduct.findUnique({
-      where: { companyId_supplierId_productId: { companyId, supplierId, productId } }, select: linkSelect,
-    });
+    // Evita disparar as quatro leituras relacionais na mesma conexão transacional.
+    type Row = Omit<Link, 'unit' | 'conversion' | 'supplier' | 'product'> & {
+      unitCode: string; unitDisabled: Date | null; factor: Prisma.Decimal | null;
+      code: string; legalName: string; supplierDisabled: Date | null;
+      sku: string; name: string; productDisabled: Date | null;
+    };
+    const [row] = await db.$queryRaw<Row[]>`
+      SELECT l."supplierId", l."productId", l."supplierCode", l."unitId", l.preferred, l."disabledAt",
+        l."createdAt", l."updatedAt", l."referenceCost", l."minimumQuantity", l."leadDays",
+        u.code AS "unitCode", u."disabledAt" AS "unitDisabled", c.factor,
+        s.code, s."legalName", s."disabledAt" AS "supplierDisabled", p.sku, p.name, p."disabledAt" AS "productDisabled"
+      FROM "SupplierProduct" l
+      JOIN "MeasureUnit" u ON (u."companyId", u.id) = (l."companyId", l."unitId")
+      JOIN "Supplier" s ON (s."companyId", s.id) = (l."companyId", l."supplierId")
+      JOIN "Product" p ON (p."companyId", p.id) = (l."companyId", l."productId")
+      LEFT JOIN "ProductConversion" c ON (c."companyId", c."productId", c."unitId") =
+        (l."companyId", l."productId", l."conversionUnitId")
+      WHERE l."companyId" = ${companyId}::uuid AND l."supplierId" = ${supplierId}::uuid AND l."productId" = ${productId}::uuid`;
     if (!row) throw new NotFoundException('Vínculo indisponível.');
-    return row;
+    const { unitCode, unitDisabled, factor, code, legalName, supplierDisabled, sku, name, productDisabled, ...link } = row;
+    return { ...link, unit: { code: unitCode, disabledAt: unitDisabled }, conversion: factor === null ? null : { factor },
+      supplier: { id: link.supplierId, code, legalName, disabledAt: supplierDisabled },
+      product: { id: link.productId, sku, name, disabledAt: productDisabled } } satisfies Link;
   }
 
   private async validateUnit(db: Prisma.TransactionClient, companyId: string, productId: string, baseUnitId: string, unitId: string) {

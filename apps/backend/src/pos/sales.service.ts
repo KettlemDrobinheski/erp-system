@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type { PosSale, Prisma } from '../generated/prisma/client';
 import { InventoryLedger } from '../inventory/ledger';
+import { convert, positive } from '../inventory/math';
 import { Decimal, gtinKey, pageOf, requireKeys } from '../products/values';
 import type { PermissionKey } from '../organization/permissions';
 import { actor, localKey, own, posAudit, PosScope, safePosNote, scopeKey, session, type Db, type LockedSale, type PosContext } from './context';
@@ -113,13 +114,21 @@ export class PosSalesService {
 
   create(ctx: PosContext, input: CreateSaleDto, key?: string) {
     return this.scope.write(ctx, 'sales.create', key, 'sale.create', input, async (db, current) => {
-      own(current, (await session(db, current, input.sessionId, 'OPEN')).operatorId);
       const where = scopeKey(current);
-      const latest = await measurePos('pos.sale.sequence.lookup', () =>
-        db.posSale.findFirst({ where, orderBy: { number: 'desc' }, select: { number: true } }));
+      const [opening] = await measurePos('pos.session.sequence', () => db.$queryRaw<{
+        operatorId: string; state: string; latest: number | null;
+      }[]>`
+        SELECT s."operatorId", s.state::text, (
+          SELECT max(v.number) FROM "PosSale" v
+          WHERE (v."companyId", v."branchId") = (s."companyId", s."branchId")
+        ) AS latest FROM "PosSession" s
+        WHERE s."companyId" = ${where.companyId}::uuid AND s."branchId" = ${where.branchId}::uuid AND s.id = ${input.sessionId}::uuid`);
+      if (!opening) throw new NotFoundException('Sessão indisponível.');
+      if (opening.state !== 'OPEN') throw new ConflictException('Sessão fora do estado necessário.');
+      own(current, opening.operatorId);
       const priced = await this.price(db, current, input);
       const sale = await db.posSale.create({ data: { ...where, ...priced.sums, sessionId: input.sessionId,
-        operatorId: actor(current), number: (latest?.number ?? 0) + 1, customerId: input.customerId, buyerId: input.buyerId,
+        operatorId: actor(current), number: (opening.latest ?? 0) + 1, customerId: input.customerId, buyerId: input.buyerId,
         cart: this.persistCart(input), reason: input.reason === undefined ? null : safePosNote(input.reason) } });
       await this.saveLines(db, current, sale.id, priced.lines);
       await posAudit(db, current, 'PosSale', sale.id, 'sale.create', { total: sale.total.toFixed(2), revision: sale.revision });
@@ -313,16 +322,25 @@ export class PosSalesService {
     }
     const rows = [];
     const now = new Date();
-    const productIds = [...new Set(input.items.map(({ productId }) => productId.toLowerCase()))];
+    // Uma linha por item, inclusive quando o mesmo produto usa unidades ou faixas diferentes.
+    const requested = input.items.map(({ productId, unitId, quantity }, idx) => ({ idx, productId, unitId, quantity }));
     const catalog = await measurePos('pos.product.catalog', () => db.$queryRaw<{
-      id: string; name: string; defaultPrice: Money | null; sellingMode: string; baseUnitId: string;
-      trackStock: boolean; trackLots: boolean; trackExpiry: boolean; disabledAt: Date | null;
+      idx: number; id: string; name: string; defaultPrice: Money | null; sellingMode: string; baseUnitId: string;
+      trackStock: boolean; disabledAt: Date | null; unitId: string | null; factor: Money | null;
+      tierId: string | null; tierPrice: Money | null;
       available: boolean | null; branchPrice: Money | null; promotionId: string | null; promotionPrice: Money | null;
     }[]>`
-      SELECT p.id, p.name, p."defaultPrice", p."sellingMode"::text, p."baseUnitId", p."trackStock",
-        p."trackLots", p."trackExpiry", p."disabledAt", bp.available, bp.price AS "branchPrice",
+      SELECT req.idx, p.id, p.name, p."defaultPrice", p."sellingMode"::text, p."baseUnitId", p."trackStock",
+        u.id AS "unitId", f.factor, tier.id AS "tierId", tier.price AS "tierPrice",
+        p."disabledAt", bp.available, bp.price AS "branchPrice",
         promo.id AS "promotionId", promo.price AS "promotionPrice"
-      FROM "Product" p
+      FROM jsonb_to_recordset(${JSON.stringify(requested)}::jsonb)
+        AS req(idx int, "productId" uuid, "unitId" uuid, quantity numeric)
+      JOIN "Product" p ON p."companyId" = ${companyId}::uuid AND p.id = req."productId"
+      LEFT JOIN "MeasureUnit" u ON u."companyId" = p."companyId"
+        AND u.id = coalesce(req."unitId", p."baseUnitId") AND u."disabledAt" IS NULL
+      LEFT JOIN "ProductConversion" pc ON (pc."companyId", pc."productId", pc."unitId") = (p."companyId", p.id, u.id)
+      CROSS JOIN LATERAL (SELECT CASE WHEN u.id = p."baseUnitId" THEN 1::numeric ELSE pc.factor END AS factor) f
       LEFT JOIN "BranchProduct" bp ON bp."companyId" = p."companyId" AND bp."productId" = p.id
         AND bp."branchId" = ${branchId}::uuid
       LEFT JOIN LATERAL (
@@ -331,19 +349,27 @@ export class PosSalesService {
           AND pp.status = 'ACTIVE' AND pp."startsAt" <= ${now} AND pp."endsAt" > ${now}
         LIMIT 1
       ) promo ON true
-      WHERE p."companyId" = ${companyId}::uuid AND p.id = ANY(${productIds}::uuid[])
+      LEFT JOIN LATERAL (
+        SELECT t.id, t.price FROM "PosPriceTier" t
+        WHERE t."companyId" = p."companyId" AND t."branchId" = ${branchId}::uuid AND t."productId" = p.id
+          AND t.enabled AND t.minimum <= req.quantity * f.factor AND promo.id IS NULL
+        ORDER BY t.minimum DESC LIMIT 1
+      ) tier ON true
     `);
-    const byProduct = new Map(catalog.map((product) => [product.id, product]));
+    const byLine = new Map(catalog.map((product) => [product.idx, product]));
     for (const [i, line] of input.items.entries()) {
-      const product = byProduct.get(line.productId.toLowerCase());
+      const product = byLine.get(i);
       if (!product || !product.trackStock || product.disabledAt) throw new NotFoundException('Produto indisponível no estoque.');
       if (product.available === false) throw new ConflictException('Produto indisponível na filial.');
-      const measures = await this.ledger.measure(db, companyId, product, line.quantity, line.unitId);
+      const quantity = positive(line.quantity);
+      if (!product.unitId) throw new BadRequestException('Unidade de medida indisponível.');
+      if (!product.factor) throw new BadRequestException('Conversão não cadastrada para o produto.');
+      const measures = { quantity, unitId: line.unitId ?? product.baseUnitId, factor: product.factor,
+        baseQuantity: convert(quantity, product.factor) };
       if (product.sellingMode === 'UNIT' && !measures.baseQuantity.isInteger()) throw new BadRequestException('Produto exige unidades inteiras.');
       if (line.locationId) await this.ledger.location(db, companyId, branchId, line.locationId);
-      const tier = line.manualPrice === undefined && product.promotionId === null
-        ? await measurePos('pos.price.tier', () => db.posPriceTier.findFirst({ where: { companyId, branchId, productId: line.productId, enabled: true,
-          minimum: { lte: measures.baseQuantity } }, orderBy: { minimum: 'desc' } })) : null;
+      const tier = line.manualPrice === undefined && product.tierId
+        ? { id: product.tierId, price: product.tierPrice! } : null;
       const unitPrice = line.manualPrice !== undefined ? new Decimal(line.manualPrice)
         : product.promotionPrice ?? tier?.price ?? product.branchPrice ?? product.defaultPrice;
       if (unitPrice === null) throw new ConflictException('Preço indisponível.');

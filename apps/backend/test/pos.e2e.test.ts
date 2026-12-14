@@ -178,6 +178,18 @@ describe.skipIf(!url)('PDV HTTP', () => {
     }, operator);
   const salePath = (id: string, action: string) => 'sales/' + id + '/' + action;
 
+  it('mantém faixas por linha ao revalidar o mesmo produto e libera ambas as reservas', async () => {
+    const sale = await newSale({ items: [
+      { productId: product, quantity: '0.100' }, { productId: product, quantity: '0.300' },
+    ] });
+    expect(sale.total).toBe('7.40');
+    await call(salePath(sale.id, 'prepare'), 'POST', 201, { revision: sale.revision }, seller);
+    const where = { companyId: company, branchId: branch, saleId: sale.id };
+    expect(await db.posAllocation.count({ where: { ...where, releasedAt: null } })).toBe(2);
+    await call(salePath(sale.id, 'cancel-prepared'), 'POST', 201, reason);
+    expect(await db.posAllocation.count({ where: { ...where, releasedAt: { not: null }, issuedId: null } })).toBe(2);
+  });
+
   it('reserva estoque, calcula troco, rejeita soma incompleta e baixa uma vez', async () => {
     const sale = await newSale();
     await call(salePath(sale.id, 'prepare'), 'POST', 201, { revision: sale.revision }, seller);
@@ -937,16 +949,18 @@ describe.skipIf(!url)('PDV HTTP', () => {
     let payment: Promise<Response> | undefined;
     try {
       await db.$transaction(async (tx) => {
-        await tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${company}::uuid FOR UPDATE`;
+        const [blocker] = await tx.$queryRaw<{ pid: number }[]>`
+          SELECT pg_backend_pid() AS pid FROM "Company" WHERE id = ${company}::uuid FOR UPDATE`;
         payment = request(salePath(sale.id, 'payments'), 'POST',
           { kind: 'CASH', value: sale.total, tendered: sale.total }, operator, undefined, remote);
         const until = performance.now() + 1_500;
         let waiting = false;
         while (!waiting && performance.now() < until) {
           const [sample] = await db.$queryRaw<{ waiting: boolean }[]>`
-            SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
-              AND wait_event_type = 'Lock' AND query LIKE '%FROM "Company" WHERE id =%'
-              AND (query LIKE '%FOR UPDATE%' OR query LIKE '%FOR SHARE%')) AS waiting`;
+            SELECT EXISTS (SELECT 1 FROM pg_stat_activity a JOIN pg_locks l USING (pid)
+              WHERE a.datname = current_database() AND a.wait_event_type = 'Lock'
+                AND ${blocker.pid}::int = ANY(pg_blocking_pids(a.pid))
+                AND l.relation = '"Company"'::regclass AND l.mode = 'RowShareLock' AND l.granted) AS waiting`;
           waiting = sample.waiting;
           if (!waiting) await new Promise((resolve) => setTimeout(resolve, 20));
         }
@@ -996,15 +1010,17 @@ describe.skipIf(!url)('PDV HTTP', () => {
       // Hold only sale A, so the outcome distinguishes row-level locking
       // from serializing both payment requests by company.
       await db.$transaction(async (tx) => {
-        await tx.$queryRaw`SELECT id FROM "PosSale" WHERE "companyId"=${company}::uuid
+        const [blocker] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid FROM "PosSale" WHERE "companyId"=${company}::uuid
           AND "branchId"=${branch}::uuid AND id=${a.id}::uuid FOR UPDATE`;
         first = request(pathA, 'POST', exact(a.total), seller, firstKey);
         const until = performance.now() + 1_250;
         let waiting = false;
         while (!waiting && performance.now() < until) {
           const [locks] = await db.$queryRaw<{ waiting: boolean }[]>`
-            SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
-              AND wait_event_type='Lock' AND query LIKE '%FROM "PosSale" WHERE "companyId"%FOR UPDATE%') AS waiting`;
+            SELECT EXISTS (SELECT 1 FROM pg_stat_activity a JOIN pg_locks l USING (pid)
+              WHERE a.datname = current_database() AND a.wait_event_type = 'Lock'
+                AND ${blocker.pid}::int = ANY(pg_blocking_pids(a.pid))
+                AND l.relation = '"PosSale"'::regclass AND l.mode = 'RowShareLock' AND l.granted) AS waiting`;
           waiting = locks.waiting;
           if (!waiting) await new Promise((resolve) => setTimeout(resolve, 15));
         }

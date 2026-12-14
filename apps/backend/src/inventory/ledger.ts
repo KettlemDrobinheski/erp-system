@@ -235,14 +235,40 @@ export class InventoryLedger {
     }, select: { id: true } })) throw new ForbiddenException('Operação restrita durante a coleta.');
   }
 
+  private async postingContext(op: Operation, position: StockPosition, input: Posting) {
+    const { companyId, branchId, productId, locationId } = position;
+    if (input.type !== 'HOLD' && input.type !== 'SALE') {
+      await this.requireObservable(op, branchId, position);
+      const location = await this.location(op.tx, companyId, branchId, locationId);
+      return { lockedById: location.lockedById, before: await this.valuation(op.tx, position) };
+    }
+    // A empresa está protegida contra mudanças de inventário. Havendo coleta cega,
+    // mantenha as verificações completas de escopo, categoria, posição e lote.
+    const [row] = await op.tx.$queryRaw<{
+      blind: boolean; location: string | null; lockedById: string | null;
+      quantity: Amount | null; average: Amount | null; value: Amount | null;
+    }[]>`
+      SELECT l.id AS location, l."lockedById", v.quantity, v.average, v.value, EXISTS (
+        SELECT 1 FROM "StockCount" c WHERE (c."companyId", c."branchId") = (k.company, k.branch)
+          AND c.state = 'COUNTING' AND c."strictBlind" AND ${op.ctx.actor.user.id}::uuid = ANY(c."counterIds")
+      ) AS blind
+      FROM (SELECT ${companyId}::uuid AS company, ${branchId}::uuid AS branch) k
+      LEFT JOIN "StockLocation" l ON (l."companyId", l."branchId", l.id) = (k.company, k.branch, ${locationId}::uuid)
+        AND l."disabledAt" IS NULL
+      LEFT JOIN "StockValuation" v ON (v."companyId", v."branchId", v."productId") = (k.company, k.branch, ${productId}::uuid)`;
+    if (row.blind) await this.requireObservable(op, branchId, position);
+    if (!row.location) throw new NotFoundException('Localização indisponível.');
+    return { lockedById: row.lockedById, before: row.quantity === null ? emptyValuation
+      : { quantity: row.quantity, average: row.average, value: row.value } };
+  }
+
   async post(op: Operation, position: StockPosition, input: Posting) {
     const { tx, ctx } = op;
     if (position.companyId !== ctx.companyId) throw new NotFoundException('Posição indisponível.');
     const companyId = position.companyId;
     const branchId = position.branchId;
-    await this.requireObservable(op, branchId, position);
-    const location = await this.location(tx, companyId, branchId, position.locationId);
-    if (location.lockedById && location.lockedById !== input.countId) throw new ConflictException('Localização bloqueada por inventário.');
+    const { lockedById, before } = await this.postingContext(op, position, input);
+    if (lockedById && lockedById !== input.countId) throw new ConflictException('Localização bloqueada por inventário.');
     const deltaFree = input.delta.free ?? zero;
     const deltaReserved = input.delta.reserved ?? zero;
     const deltaBlocked = input.delta.blocked ?? zero;
@@ -251,7 +277,6 @@ export class InventoryLedger {
     const delta = new Decimal(deltaFree).plus(deltaReserved).plus(deltaBlocked).plus(deltaChecking);
     const beforeBalance = physical(position);
     const afterBalance = beforeBalance.plus(delta);
-    const before = await this.valuation(tx, position);
     if (delta.gt(0) && before.quantity.lt(0) && position.free.gte(0) && !input.neutral) {
       throw new ConflictException('Regularize o saldo na posição negativa antes de receber em outra localização.');
     }

@@ -1,8 +1,8 @@
-import { ConflictException, Inject, Injectable } from '@nestjs/common';
+import { ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { randomUUID, createHash } from 'node:crypto';
 import type { PosAllocation, PosSaleItem, Prisma, StockPosition } from '../generated/prisma/client';
 import { InventoryLedger, type Operation } from '../inventory/ledger';
-import { isExpired } from '../inventory/math';
+import { isExpired, localDay } from '../inventory/math';
 import { Decimal } from '../products/values';
 import { actor, scopeKey, type Db, type PosContext } from './context';
 
@@ -18,7 +18,8 @@ export class PosStockService {
   }
 
   done(op: Operation, changed: number) {
-    return op.tx.stockOperation.update({ where: { companyId_id: { companyId: op.ctx.companyId, id: op.id } }, data: { result: { changed } } });
+    return op.tx.stockOperation.update({ where: { companyId_id: { companyId: op.ctx.companyId, id: op.id } },
+      data: { result: { changed } }, select: { id: true } });
   }
 
   async reserve(db: Db, ctx: PosContext, saleId: string,
@@ -28,7 +29,7 @@ export class PosStockService {
     const tracked = items.filter((item) => item.tracked);
     if (!tracked.length) return;
     const op = await this.operation(db, ctx, saleId, 'pos.reserve');
-    const today = new Date(await this.ledger.day(db, scope.companyId));
+    const today = new Date(ctx.tenant.timeZone ? localDay(ctx.tenant.timeZone) : await this.ledger.day(db, scope.companyId));
     let count = 0;
     for (const item of tracked) {
       // Recuperação de reserva não passa pela revalidação de preços.
@@ -45,7 +46,8 @@ export class PosStockService {
         const hold = await db.stockHold.create({ data: { ...scope, positionId: position.id, kind: 'RESERVED', original: quantity, remaining: quantity },
           select: { id: true } });
         await this.ledger.post(op, position, { type: 'HOLD', baseQuantity: quantity, delta: { free: quantity.negated(), reserved: quantity } });
-        await db.posAllocation.create({ data: { ...scope, saleId, itemId: item.id, positionId: position.id, holdId: hold.id, quantity } });
+        await db.posAllocation.create({ data: { ...scope, saleId, itemId: item.id, positionId: position.id, holdId: hold.id, quantity },
+          select: { id: true } });
         remaining = remaining.minus(quantity);
         if (remaining.isZero()) break;
       }
@@ -67,11 +69,10 @@ export class PosStockService {
     }
     if (!active.length) return [];
     const op = await this.operation(db, ctx, saleId, 'pos.issue');
-    const today = await this.ledger.day(db, ctx.tenant.companyId);
+    const today = ctx.tenant.timeZone ? localDay(ctx.tenant.timeZone) : await this.ledger.day(db, ctx.tenant.companyId);
     const issuedCosts: (Prisma.Decimal | null)[] = [];
     for (const allocation of active) {
-      const pos = await this.position(op, allocation);
-      await this.ledger.product(db, allocation.companyId, pos.productId);
+      const pos = await this.issuePosition(op, allocation);
       if (await this.expired(op, pos, today)) throw new ConflictException('Lote indisponível. Recupere o pagamento.');
       const movement = await this.ledger.post(op, pos, { type: 'SALE', baseQuantity: allocation.quantity,
         delta: { reserved: allocation.quantity.negated() }, reason: 'POS' });
@@ -99,6 +100,25 @@ export class PosStockService {
     await this.done(op, active.length);
   }
 
+  // Releia a posição a cada baixa. Duas linhas podem consumir o mesmo saldo em sequência.
+  private async issuePosition(op: Operation, allocation: PosAllocation) {
+    const [row] = await op.tx.$queryRaw<(StockPosition & {
+      kind: string; remaining: Prisma.Decimal; holdPosition: string; active: boolean;
+    })[]>`
+      SELECT p.*, h.kind::text, h.remaining, h."positionId" AS "holdPosition",
+        (product."trackStock" AND product."disabledAt" IS NULL) AS active
+      FROM "StockPosition" p
+      JOIN "StockHold" h ON (h."companyId", h."branchId", h.id) = (p."companyId", p."branchId", ${allocation.holdId}::uuid)
+      JOIN "Product" product ON (product."companyId", product.id) = (p."companyId", p."productId")
+      WHERE p."companyId" = ${op.ctx.companyId}::uuid AND p."branchId" = ${allocation.branchId}::uuid
+        AND p.id = ${allocation.positionId}::uuid`;
+    if (!row || row.kind !== 'RESERVED' || !row.remaining.eq(allocation.quantity) || row.holdPosition !== row.id) {
+      throw new ConflictException('Retenção de venda inconsistente.');
+    }
+    if (!row.active) throw new NotFoundException('Produto indisponível no estoque.');
+    return row;
+  }
+
   private async position(op: Operation, allocation: PosAllocation) {
     const hold = await op.tx.stockHold.findUniqueOrThrow({ where: { companyId_branchId_id: {
       companyId: allocation.companyId, branchId: allocation.branchId, id: allocation.holdId,
@@ -115,7 +135,9 @@ export class PosStockService {
 
   private async finishAllocation(op: Operation, allocation: PosAllocation, changes: Prisma.PosAllocationUncheckedUpdateInput) {
     const scope = { companyId: allocation.companyId, branchId: allocation.branchId };
-    await op.tx.stockHold.update({ where: { companyId_branchId_id: { ...scope, id: allocation.holdId } }, data: { remaining: 0 } });
-    await op.tx.posAllocation.update({ where: { companyId_branchId_id: { ...scope, id: allocation.id } }, data: changes });
+    await op.tx.stockHold.update({ where: { companyId_branchId_id: { ...scope, id: allocation.holdId } },
+      data: { remaining: 0 }, select: { id: true } });
+    await op.tx.posAllocation.update({ where: { companyId_branchId_id: { ...scope, id: allocation.id } },
+      data: changes, select: { id: true } });
   }
 }

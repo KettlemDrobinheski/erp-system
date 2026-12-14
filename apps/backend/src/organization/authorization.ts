@@ -12,6 +12,7 @@ import { ownerOnlyPermissions, permissions, type PermissionKey } from './permiss
 import { measurePos, measureSync, recordPosTiming } from '../pos/timings';
 
 export interface TenantContext {
+  readonly timeZone?: string;
   actor: AuthPrincipal;
   companyId: string;
   membershipId: string;
@@ -43,9 +44,9 @@ export class AuthorizationService {
   private async resolve(db: Prisma.TransactionClient, actor: AuthPrincipal, companyId: string,
     permission: PermissionKey, branchId: string | undefined, recheckSession: boolean): Promise<TenantContext> {
     const [member] = await measurePos('auth.tenant.resolve', () => db.$queryRaw<{
-      id: string; owner: boolean; keys: string[]; branchIds: string[]; sessionValid: boolean;
+      id: string; owner: boolean; keys: string[]; branchIds: string[]; sessionValid: boolean; timeZone: string;
     }[]>`
-      SELECT m.id, access.owner, access.keys, CASE WHEN ${recheckSession} THEN EXISTS (
+      SELECT m.id, c."timeZone", access.owner, access.keys, CASE WHEN ${recheckSession} THEN EXISTS (
         SELECT 1 FROM "Session" s WHERE s.id = ${actor.sessionId}::uuid AND s."userId" = m."userId"
           AND s."expiresAt" > ${new Date()} AND s."revokedAt" IS NULL
       ) ELSE true END AS "sessionValid", ARRAY(
@@ -76,7 +77,8 @@ export class AuthorizationService {
       || (!owner && branchIds.length === 0) || (branchId && !owner && !branchIds.includes(branchId)))) {
       throw new ForbiddenException('Acesso negado.');
     }
-    return { actor, companyId, membershipId: member.id, owner, branchIds, permissions: effective };
+    return { actor, companyId, membershipId: member.id, owner, branchIds, permissions: effective,
+      ...(recheckSession ? { timeZone: member.timeZone } : {}) };
   }
 
   write<T>(
@@ -91,13 +93,20 @@ export class AuthorizationService {
       // A fila consultiva impede que novos leitores prolonguem a espera de um escritor
       // exclusivo na linha da empresa quando há operações de venda em vários processos.
       const admission = 'erp.company.write:' + requested.companyId;
-      await measurePos('db.company-admission', () => companyLock === 'shared'
-        ? tx.$queryRaw`SELECT pg_advisory_xact_lock_shared(hashtextextended(${admission}, 0))::text`
-        : tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${admission}, 0))::text`);
-      // Todos os escritores empresariais usam a mesma linha antes de ler permissões e alterar vínculos.
-      await measurePos('db.company-lock.statement', () => companyLock === 'shared'
-        ? tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${requested.companyId}::uuid FOR SHARE`
-        : tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${requested.companyId}::uuid FOR UPDATE`);
+      if (companyLock === 'shared') {
+        // A subconsulta correlacionada só pode bloquear a linha após a admissão.
+        // A revalidação abaixo exige um novo snapshot READ COMMITTED após a espera.
+        await measurePos('db.company.shared-locks', () => tx.$queryRaw`
+          WITH admitted AS MATERIALIZED (
+            SELECT ${requested.companyId}::uuid AS company, pg_advisory_xact_lock_shared(hashtextextended(${admission}, 0))
+          )
+          SELECT (SELECT c.id FROM "Company" c WHERE c.id = a.company FOR SHARE) AS id FROM admitted a`);
+      } else {
+        await measurePos('db.company-admission', () =>
+          tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${admission}, 0))::text`);
+        await measurePos('db.company-lock.statement', () =>
+          tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${requested.companyId}::uuid FOR UPDATE`);
+      }
       const context = await measurePos('db.session-permissions', () =>
         this.resolve(tx, requested.actor, requested.companyId, permission, branchId, true));
       return operation(tx, context);

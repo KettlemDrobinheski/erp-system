@@ -26,14 +26,17 @@ export async function creditReduction(db: Tx, address: FinancialAddress, saleId:
 export class FinancialPosProjector {
   constructor(@Inject(FinancialJournalService) private readonly journal: FinancialJournalService) {}
 
-  private async mapping(db: Tx, address: FinancialAddress, date: Date, replay: boolean) {
+  private async mapping(db: Tx, address: FinancialAddress, date: Date, replay: boolean, saleId?: string) {
     const [config] = await db.$queryRaw<{
-      activatedAt: Date | null; settings: PosMapping; backfillExists: boolean; timeZone: string; cutoverDate: Date | null;
+      activatedAt: Date | null; settings: PosMapping; backfillExists: boolean; timeZone: string; cutoverDate: Date | null; projected: boolean;
     }[]>`
       SELECT cfg."activatedAt", cfg.settings, c."timeZone", fc."cutoverDate", EXISTS (
         SELECT 1 FROM "FinancialPosBackfill" b
         WHERE (b."companyId", b."branchId") = (cfg."companyId", cfg."branchId")
-      ) AS "backfillExists"
+      ) AS "backfillExists", EXISTS (
+        SELECT 1 FROM "FinancialPosEvent" ev WHERE (ev."companyId", ev."branchId") = (cfg."companyId", cfg."branchId")
+          AND ev.kind = 'SALE' AND ev."sourceId" = ${saleId ?? null}::uuid
+      ) AS projected
       FROM "FinancialPosConfiguration" cfg JOIN "Company" c ON c.id = cfg."companyId"
       LEFT JOIN "FinancialCutover" fc ON fc."companyId" = c.id
       WHERE cfg."companyId" = ${address.companyId}::uuid AND cfg."branchId" = ${address.branchId}::uuid
@@ -45,7 +48,7 @@ export class FinancialPosProjector {
     if (!config.activatedAt && !replay) return undefined;
     const effectiveDate = day(date, config.timeZone);
     if (!config.cutoverDate || effectiveDate < config.cutoverDate.toISOString().slice(0, 10)) return undefined;
-    return { mapping: config.settings, effectiveDate };
+    return { mapping: config.settings, effectiveDate, projected: config.projected };
   }
 
   private async event(db: Tx, address: FinancialAddress, kind: FinancialPosEventKind, sourceId: string) {
@@ -68,8 +71,8 @@ export class FinancialPosProjector {
   }) {
     if (sale.state !== 'COMPLETED' || !sale.completedAt) return;
     const address = { companyId: sale.companyId, branchId: sale.branchId };
-    const config = await this.mapping(db, address, sale.completedAt, replay);
-    if (!config || await this.event(db, address, 'SALE', sale.id)) return;
+    const config = await this.mapping(db, address, sale.completedAt, replay, sale.id);
+    if (!config || config.projected) return;
     const { mapping: m, effectiveDate } = config;
     const where = { ...address, saleId: sale.id };
     const payments = completed?.payments ?? await db.posPayment.findMany({
@@ -82,10 +85,17 @@ export class FinancialPosProjector {
     const externals = payments.filter((p) => p.kind !== 'STORE_CREDIT' && p.kind !== 'CASH');
     const external = externals.reduce((a, p) => a.plus(p.amount), zero);
     if (!cash.plus(external).plus(credit?.original ?? zero).eq(sale.total)) throw new ConflictException('Composição financeira da venda inconsistente.');
-    const journalId = await measurePos('finance.revenue', () => this.book(db, address, actorId, effectiveDate, cash.gt(0), 'Receita de venda PDV', [
-      entry('DEBIT', cash, m.assetCategoryId, m.cashAccountId), entry('DEBIT', external, m.assetCategoryId, m.externalAccountId),
-      entry('DEBIT', credit?.original ?? zero, m.creditCategoryId), entry('CREDIT', sale.total, m.revenueCategoryId),
-    ]));
+    const issuedCosts = completed?.issuedCosts ?? (await db.posAllocation.findMany({
+      where: { ...where, issuedId: { not: null } }, select: { issued: { select: { totalValue: true } } },
+    })).map(({ issued }) => issued?.totalValue ?? null);
+    const untracked = completed?.untracked ?? (await db.posSaleItem.count({ where: { ...where, tracked: false } })) > 0;
+    const rawCost = issuedCosts.reduce<Prisma.Decimal>((sum, value) => sum.plus(value?.toString() ?? '0'), new CostDecimal(0));
+    const cost = cents(rawCost);
+    const { journalId, costJournal } = await measurePos('finance.sale.journals', () =>
+      this.journal.postSale(db, address, actorId, effectiveDate, cash.gt(0), [
+        entry('DEBIT', cash, m.assetCategoryId, m.cashAccountId), entry('DEBIT', external, m.assetCategoryId, m.externalAccountId),
+        entry('DEBIT', credit?.original ?? zero, m.creditCategoryId), entry('CREDIT', sale.total, m.revenueCategoryId),
+      ], [entry('DEBIT', cost, m.costCategoryId), entry('CREDIT', cost, m.stockCategoryId)]));
     if (credit && journalId) await db.financialTitle.create({ data: {
       ...address, posCreditSaleId: sale.id, kind: 'RECEIVABLE', customerId: credit.customerId,
       reference: 'POS:' + sale.id, description: 'Crediário de venda PDV', amount: credit.original,
@@ -99,14 +109,6 @@ export class FinancialPosProjector {
       const expectedDate = typeof estimate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(estimate) ? new Date(estimate + 'T00:00:00Z') : null;
       return { ...where, paymentId: p.id, gross: p.amount, expectedDate };
     }) });
-    const issuedCosts = completed?.issuedCosts ?? (await db.posAllocation.findMany({
-      where: { ...where, issuedId: { not: null } }, select: { issued: { select: { totalValue: true } } },
-    })).map(({ issued }) => issued?.totalValue ?? null);
-    const untracked = completed?.untracked ?? (await db.posSaleItem.count({ where: { ...where, tracked: false } })) > 0;
-    const rawCost = issuedCosts.reduce<Prisma.Decimal>((sum, value) => sum.plus(value?.toString() ?? '0'), new CostDecimal(0));
-    const cost = cents(rawCost);
-    const costJournal = await measurePos('finance.cmv', () => this.book(db, address, actorId, effectiveDate, false, 'CMV de venda PDV',
-      [entry('DEBIT', cost, m.costCategoryId), entry('CREDIT', cost, m.stockCategoryId)]));
     await db.financialPosEvent.createMany({ data: [
       { ...address, kind: 'SALE', sourceId: sale.id, saleId: sale.id, occurredAt: sale.completedAt,
         journalId, incomplete: externals.some((p) => !['PIX', 'DEBIT', 'CREDIT', 'CREDIT_INSTALLMENT'].includes(p.kind)) },

@@ -61,11 +61,12 @@ export class PosScope implements BeforeApplicationShutdown {
   // Sessões são alteradas sob o bloqueio exclusivo da empresa. Bloqueie apenas a venda,
   // mantendo a mesma ordem de recursos da preparação e da conclusão.
   async lockOperatorSale(db: Db, ctx: PosContext, saleId: string) {
-    type Row = LockedSale & { sessionState: string; sessionOperator: string };
+    type Row = LockedSale & { sessionState: string; sessionOperator: string; terminalId: string };
     const [sale] = await measurePos('pos.sale.row-lock', () => db.$queryRaw<Row[]>`
       SELECT s."companyId", s.id, s."sessionId", s."operatorId", s.state::text, s."preparedUntil", s.total,
         s."customerId", s."buyerId", s.revision, s.subtotal, s.discounts, s.surcharge, s.cart,
-        s."approvedRevision", s."approvedById", s."approvalUntil", t.state::text AS "sessionState", t."operatorId" AS "sessionOperator"
+        s."approvedRevision", s."approvedById", s."approvalUntil", t.state::text AS "sessionState",
+        t."operatorId" AS "sessionOperator", t."terminalId"
       FROM "PosSale" s
       JOIN "PosSession" t ON (t."companyId", t."branchId", t.id) = (s."companyId", s."branchId", s."sessionId")
       WHERE s."companyId" = ${ctx.tenant.companyId}::uuid AND s."branchId" = ${ctx.branchId}::uuid
@@ -78,9 +79,9 @@ export class PosScope implements BeforeApplicationShutdown {
   }
 
   recordPayment<T extends Prisma.InputJsonObject>(ctx: PosContext, saleId: string, key: string | undefined,
-    payment: object, execute: (db: Db, current: PosContext, sale: PaymentSale) => Promise<T>): Promise<T> {
+    payment: object, execute: (db: Db, current: PosContext, sale: PaymentSale & { terminalId: string }) => Promise<T>): Promise<T> {
     return this.runWrite(ctx, 'pos.payments.record', key, 'payment.record', { ...payment, id: saleId },
-      async (db, current) => execute(db, current, await this.lockSale(db, current, saleId)), { resource: 'payment', saleId });
+      async (db, current) => execute(db, current, await this.lockOperatorSale(db, current, saleId)), { resource: 'payment', saleId });
   }
 
   private runWrite<T extends Prisma.InputJsonObject>(ctx: PosContext, permission: PermissionKey, key: string | undefined, action: string,
