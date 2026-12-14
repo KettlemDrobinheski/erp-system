@@ -1438,6 +1438,9 @@ describe.skipIf(!url)('PDV HTTP', () => {
         const p95Ms = times[Math.ceil(times.length * 0.95) - 1];
         const salesPerSec = completed.length / (elapsedMs / 1000);
         console.log('FINANCE_ACTIVE_LOAD ' + JSON.stringify({ cashiers: count, sales: completed.length,
+          meanMs: Number((times.reduce((sum, ms) => sum + ms, 0) / times.length).toFixed(2)),
+          p50Ms: Number(times[Math.ceil(times.length * 0.50) - 1].toFixed(2)),
+          p99Ms: Number(times[Math.ceil(times.length * 0.99) - 1].toFixed(2)),
           p95Ms: Number(p95Ms.toFixed(1)), elapsedMs: Number(elapsedMs.toFixed(1)),
           salesPerSec: Number(salesPerSec.toFixed(2)),
           concurrentFinancialOperations: other.length }));

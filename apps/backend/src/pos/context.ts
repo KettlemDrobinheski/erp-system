@@ -6,7 +6,7 @@ import type { PermissionKey } from '../organization/permissions';
 import { AuthorizationService, type TenantContext } from '../organization/authorization';
 import { audit } from '../organization/audit';
 import { PrismaService } from '../prisma/prisma.service';
-import { measurePos, recordPosTiming } from './timings';
+import { measurePos, measureSync, posTimingsEnabled, recordPosTiming } from './timings';
 import { PosOverloadedException } from './http-errors';
 
 export type Db = Prisma.TransactionClient;
@@ -71,7 +71,7 @@ export class PosScope implements BeforeApplicationShutdown {
       WHERE s."companyId" = ${ctx.tenant.companyId}::uuid AND s."branchId" = ${ctx.branchId}::uuid
         AND s.id = ${saleId}::uuid FOR UPDATE OF s`);
     if (!sale) throw new NotFoundException('Venda indisponível.');
-    if (sale.sessionState !== 'OPEN') throw new ConflictException('Sessão fora do estado necessário.');
+    if (measureSync('pos.session.check', () => sale.sessionState !== 'OPEN')) throw new ConflictException('Sessão fora do estado necessário.');
     own(ctx, sale.sessionOperator);
     own(ctx, sale.operatorId);
     return sale;
@@ -89,7 +89,8 @@ export class PosScope implements BeforeApplicationShutdown {
     const fingerprint = createHash('sha256').update(JSON.stringify(canonical({ action, branchId: ctx.branchId, payload }))).digest('hex');
     const lane = shared?.resource === 'payment' ? Number.parseInt(shared.saleId[0], 16) % 4
       : shared?.resource === 'stock' ? -2 : shared?.resource === 'sequence' ? -3 : -1;
-    return this.enqueueWrite(ctx.tenant.companyId, lane, () => this.auth.write(ctx.tenant, permission, async (db, tenant) => {
+    let acquiredAt: number | undefined;
+    const write = () => this.auth.write(ctx.tenant, permission, async (db, tenant) => {
       const current = { ...ctx, tenant };
       if (shared) {
         // The command key is company-wide, even when it refers to another sale.
@@ -103,7 +104,7 @@ export class PosScope implements BeforeApplicationShutdown {
         await this.activeBranch(db, current);
       }
       const where = { companyId_key: { companyId: tenant.companyId, key } };
-      const record = await db.posCommand.findUnique({ where, select: { actorId: true, fingerprint: true, result: true } });
+      const record = await measurePos('pos.idempotency.lookup', () => db.posCommand.findUnique({ where, select: { actorId: true, fingerprint: true, result: true } }));
       if (record) {
         if (record.actorId !== tenant.actor.user.id || record.fingerprint !== fingerprint) {
           throw new ConflictException('Chave de idempotência já usada.');
@@ -120,11 +121,18 @@ export class PosScope implements BeforeApplicationShutdown {
         const lockKey = 'erp.pos.' + shared.resource + ':' + resource;
         await measurePos('pos.' + shared.resource + '.lock', () =>
           db.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))::text`);
+        if (shared.resource === 'stock' && posTimingsEnabled()) acquiredAt = performance.now();
       }
       const result = await measurePos('pos.' + action, () => execute(db, current));
-      await db.posCommand.create({ data: { ...where.companyId_key, branchId: current.branchId, actorId: tenant.actor.user.id, fingerprint, result } });
+      await measurePos('pos.idempotency.save', () => db.posCommand.create({ data: { ...where.companyId_key, branchId: current.branchId, actorId: tenant.actor.user.id, fingerprint, result } }));
       return result;
-    }, ctx.branchId, shared ? 'shared' : 'exclusive'));
+    }, ctx.branchId, shared ? 'shared' : 'exclusive');
+    return this.enqueueWrite(ctx.tenant.companyId, lane, () => {
+      if (!posTimingsEnabled() || shared?.resource !== 'stock') return write();
+      return write().finally(() => {
+        if (acquiredAt !== undefined) recordPosTiming('pos.stock.held-estimate', performance.now() - acquiredAt);
+      });
+    });
   }
 
   private async enqueueWrite<T>(companyId: string, laneId: number, operation: () => Promise<T>): Promise<T> {
@@ -174,13 +182,13 @@ export const scopeKey = (ctx: PosContext) => ({ companyId: ctx.tenant.companyId,
 export const localKey = (ctx: PosContext, id: string) => ({ companyId_branchId_id: { ...scopeKey(ctx), id } });
 export const actor = (ctx: PosContext) => ctx.tenant.actor.user.id;
 export async function session(db: Db, ctx: PosContext, id: string, state?: 'OPEN' | 'CLOSING') {
-  const row = await db.posSession.findUnique({ where: localKey(ctx, id) });
+  const row = await measurePos('pos.session.lookup', () => db.posSession.findUnique({ where: localKey(ctx, id) }));
   if (!row) throw new NotFoundException('Sessão indisponível.');
   if (state && row.state !== state) throw new ConflictException('Sessão fora do estado necessário.');
   return row;
 }
 export const own = (ctx: PosContext, operatorId: string) => {
-  if (actor(ctx) !== operatorId) throw new ForbiddenException('Operação restrita ao operador da sessão.');
+  if (measureSync('pos.operator.check', () => actor(ctx) !== operatorId)) throw new ForbiddenException('Operação restrita ao operador da sessão.');
 };
 export const posAudit = (db: Db, ctx: PosContext, entity: string, entityId: string, action: string, changes: Prisma.InputJsonObject = {}) => {
   const safe = { ...changes };

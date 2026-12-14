@@ -9,7 +9,7 @@ import type { AuthPrincipal } from '../auth/auth.service';
 import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ownerOnlyPermissions, permissions, type PermissionKey } from './permissions';
-import { measurePos, recordPosTiming } from '../pos/timings';
+import { measurePos, measureSync, recordPosTiming } from '../pos/timings';
 
 export interface TenantContext {
   actor: AuthPrincipal;
@@ -42,7 +42,7 @@ export class AuthorizationService {
 
   private async resolve(db: Prisma.TransactionClient, actor: AuthPrincipal, companyId: string,
     permission: PermissionKey, branchId: string | undefined, recheckSession: boolean): Promise<TenantContext> {
-    const [member] = await db.$queryRaw<{
+    const [member] = await measurePos('auth.tenant.resolve', () => db.$queryRaw<{
       id: string; owner: boolean; keys: string[]; branchIds: string[]; sessionValid: boolean;
     }[]>`
       SELECT m.id, access.owner, access.keys, CASE WHEN ${recheckSession} THEN EXISTS (
@@ -66,14 +66,14 @@ export class AuthorizationService {
         WHERE (mr."companyId", mr."membershipId") = (m."companyId", m.id)
       ) access
       WHERE m."companyId" = ${companyId}::uuid AND m."userId" = ${actor.user.id}::uuid AND m."disabledAt" IS NULL
-    `;
+    `);
     if (recheckSession && !member) await this.checkSession(db, actor);
     if (member && !member.sessionValid) throw new UnauthorizedException('Sessão inválida.');
     if (!member) throw new ForbiddenException('Acesso negado.');
     const { owner, branchIds } = member;
     const effective = new Set<string>(owner ? permissions : member.keys);
-    if (!effective.has(permission) || (!owner && ownerOnlyPermissions.has(permission))
-      || (!owner && branchIds.length === 0) || (branchId && !owner && !branchIds.includes(branchId))) {
+    if (measureSync('auth.permissions.check', () => !effective.has(permission) || (!owner && ownerOnlyPermissions.has(permission))
+      || (!owner && branchIds.length === 0) || (branchId && !owner && !branchIds.includes(branchId)))) {
       throw new ForbiddenException('Acesso negado.');
     }
     return { actor, companyId, membershipId: member.id, owner, branchIds, permissions: effective };
@@ -131,7 +131,8 @@ export class TenantGuard implements CanActivate {
     if (!companyId || !isUUID(companyId, '4') || (branchId !== undefined && !isUUID(branchId, '4'))) {
       throw new BadRequestException('Identificador inválido.');
     }
-    request.tenant = await this.authorization.authorize(request.auth, companyId.toLowerCase(), key, branchId?.toLowerCase());
+    request.tenant = await measurePos('auth.authorize', () =>
+      this.authorization.authorize(request.auth!, companyId.toLowerCase(), key, branchId?.toLowerCase()));
     return true;
   }
 }

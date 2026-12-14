@@ -314,7 +314,7 @@ export class PosSalesService {
     const rows = [];
     const now = new Date();
     const productIds = [...new Set(input.items.map(({ productId }) => productId.toLowerCase()))];
-    const catalog = await db.$queryRaw<{
+    const catalog = await measurePos('pos.product.catalog', () => db.$queryRaw<{
       id: string; name: string; defaultPrice: Money | null; sellingMode: string; baseUnitId: string;
       trackStock: boolean; trackLots: boolean; trackExpiry: boolean; disabledAt: Date | null;
       available: boolean | null; branchPrice: Money | null; promotionId: string | null; promotionPrice: Money | null;
@@ -332,7 +332,7 @@ export class PosSalesService {
         LIMIT 1
       ) promo ON true
       WHERE p."companyId" = ${companyId}::uuid AND p.id = ANY(${productIds}::uuid[])
-    `;
+    `);
     const byProduct = new Map(catalog.map((product) => [product.id, product]));
     for (const [i, line] of input.items.entries()) {
       const product = byProduct.get(line.productId.toLowerCase());
@@ -342,8 +342,8 @@ export class PosSalesService {
       if (product.sellingMode === 'UNIT' && !measures.baseQuantity.isInteger()) throw new BadRequestException('Produto exige unidades inteiras.');
       if (line.locationId) await this.ledger.location(db, companyId, branchId, line.locationId);
       const tier = line.manualPrice === undefined && product.promotionId === null
-        ? await db.posPriceTier.findFirst({ where: { companyId, branchId, productId: line.productId, enabled: true,
-          minimum: { lte: measures.baseQuantity } }, orderBy: { minimum: 'desc' } }) : null;
+        ? await measurePos('pos.price.tier', () => db.posPriceTier.findFirst({ where: { companyId, branchId, productId: line.productId, enabled: true,
+          minimum: { lte: measures.baseQuantity } }, orderBy: { minimum: 'desc' } })) : null;
       const unitPrice = line.manualPrice !== undefined ? new Decimal(line.manualPrice)
         : product.promotionPrice ?? tier?.price ?? product.branchPrice ?? product.defaultPrice;
       if (unitPrice === null) throw new ConflictException('Preço indisponível.');

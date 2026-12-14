@@ -260,9 +260,9 @@ export class PosPaymentsService {
       if (cash.gt(0)) await cashMovement(db, current, { sessionId: sale.sessionId, originId: sale.id, kind: 'SALE', amount: cash, reason: 'Venda concluída' });
       const row = await db.posSale.update({ where: localKey(current, id), data: { state: 'COMPLETED', completedAt: new Date(), preparedUntil: null,
         approvedRevision: null, approvedById: null, approvalUntil: null } });
-      await this.financial.sale(db, row, actor(current), false, {
+      await measurePos('finance.projection', () => this.financial.sale(db, row, actor(current), false, {
         payments, issuedCosts, untracked: items.some((item) => !item.tracked),
-      });
+      }));
       await posAudit(db, current, 'PosSale', id, 'sale.completed', { revision: row.revision, total: row.total.toFixed(2) });
       return saleView(row);
     }, 'stock');

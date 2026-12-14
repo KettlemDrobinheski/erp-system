@@ -14,6 +14,16 @@ export function recordPosTiming(name: string, elapsed: number) {
   measurements.set(name, metric);
 }
 
+export function measureSync<T>(name: string, run: () => T): T {
+  if (!posTimingsEnabled()) return run();
+  const start = performance.now();
+  try {
+    return run();
+  } finally {
+    recordPosTiming(name, performance.now() - start);
+  }
+}
+
 export async function measurePos<T>(name: string, run: () => PromiseLike<T>): Promise<T> {
   if (!posTimingsEnabled()) return run();
   const start = performance.now();

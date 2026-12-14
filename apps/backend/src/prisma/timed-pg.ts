@@ -22,6 +22,19 @@ export class TimedPrismaPg extends PrismaPg {
       });
     }
     pool.connect = connect;
+    const start = adapter.startTransaction.bind(adapter);
+    adapter.startTransaction = async (isolation) => {
+      // Includes checkout, BEGIN and any SET TRANSACTION.
+      const tx = await measurePos('db.transaction.start', () => start(isolation));
+      const execute = tx.executeRaw.bind(tx);
+      tx.executeRaw = (query) => {
+        // The adapter's commit() only releases the client. Prisma sends COMMIT via executeRaw.
+        if (query.sql === 'COMMIT') return measurePos('db.transaction.commit', () => execute(query));
+        if (query.sql === 'ROLLBACK') return measurePos('db.transaction.rollback', () => execute(query));
+        return execute(query);
+      };
+      return tx;
+    };
     return adapter;
   }
 }

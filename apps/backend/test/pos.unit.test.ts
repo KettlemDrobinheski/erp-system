@@ -4,7 +4,7 @@ import { PosScope, type PosContext } from '../src/pos/context';
 import { PosHttpErrors, PosOverloadedException } from '../src/pos/http-errors';
 import type { AuthorizationService } from '../src/organization/authorization';
 import type { PrismaService } from '../src/prisma/prisma.service';
-import { combineTimings, recordPosTiming, takePosTimings } from '../src/pos/timings';
+import { combineTimings, measurePos, measureSync, recordPosTiming, takePosTimings } from '../src/pos/timings';
 import { dueDate } from '../src/pos/credit.service';
 import { distribute } from '../src/pos/sales.service';
 import { Decimal } from '../src/products/values';
@@ -24,6 +24,26 @@ it('soma as amostras dos processos sem calcular médias de médias ou duplicar j
     expect(takePosTimings()).toEqual({});
   } finally {
     vi.unstubAllEnvs();
+  }
+});
+
+it('mantém os tempos desligados por padrão e preserva resultados e exceções', async () => {
+  vi.stubEnv('POS_TIMINGS', undefined);
+  try {
+    expect(await measurePos('outer', async () => measureSync('inner', () => 42))).toBe(42);
+    expect(takePosTimings()).toEqual({});
+    vi.stubEnv('POS_TIMINGS', '1');
+    const failure = new Error('private-value');
+    await expect(measurePos('outer', async () => measureSync('inner', () => { throw failure; })))
+      .rejects.toBe(failure);
+    const report = takePosTimings();
+    expect(report.outer.count).toBe(1);
+    expect(report.inner.count).toBe(1);
+    expect(report.outer.totalMs).toBeGreaterThanOrEqual(report.inner.totalMs);
+    expect(JSON.stringify(report)).not.toContain(failure.message);
+  } finally {
+    vi.unstubAllEnvs();
+    takePosTimings();
   }
 });
 

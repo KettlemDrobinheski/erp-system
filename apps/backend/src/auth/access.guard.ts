@@ -1,3 +1,4 @@
+import { measurePos } from '../pos/timings';
 import { Inject, Injectable, UnauthorizedException, createParamDecorator } from '@nestjs/common';
 import type { CanActivate, ExecutionContext } from '@nestjs/common';
 import { AuthService, type AuthPrincipal } from './auth.service';
@@ -15,7 +16,7 @@ export class AccessGuard implements CanActivate {
     const request = context.switchToHttp().getRequest<AuthRequest>();
     const match = /^Bearer ([A-Za-z0-9_.-]{1,2048})$/i.exec(request.headers.authorization ?? '');
     if (!match) throw new UnauthorizedException('Sessão inválida.');
-    request.auth = await this.auth.authenticate(match[1]);
+    request.auth = await measurePos('auth.authenticate', () => this.auth.authenticate(match[1]));
     return true;
   }
 }
