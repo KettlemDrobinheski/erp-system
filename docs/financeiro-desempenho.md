@@ -4,6 +4,8 @@ Consulte também a [instrumentação detalhada e os resultados da Etapa 09.3](fi
 
 A [Etapa 09.4](financeiro-otimizacao-09-4.md) apresenta as reduções de consultas, comparações A/B e a validação das três rodadas seguintes.
 
+A [Etapa 09.5](financeiro-concorrencia-09-5.md) detalha a espera do cliente HTTP, a concorrência por produto e as três rodadas com o novo bloqueio.
+
 ## Protocolo de 13/12/2026
 
 O ponto de partida foi `dfef28b`. A referência inclui a instrumentação da 09.1. A comparação usa a mesma instrumentação com as mudanças da 09.2. O cenário é o teste “integra caixa” em `apps/backend/test/pos.e2e.test.ts`. Ele é diferente do ensaio de cinco minutos de pagamentos mistos.

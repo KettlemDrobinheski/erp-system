@@ -4,7 +4,7 @@ import { InventoryLedger } from '../inventory/ledger';
 import { convert, positive } from '../inventory/math';
 import { Decimal, gtinKey, pageOf, requireKeys } from '../products/values';
 import type { PermissionKey } from '../organization/permissions';
-import { actor, localKey, own, posAudit, PosScope, safePosNote, scopeKey, session, type Db, type LockedSale, type PosContext } from './context';
+import { actor, auditedResult, localKey, own, posAudit, PosScope, safePosNote, scopeKey, session, type Db, type LockedSale, type PosContext } from './context';
 import type { ApprovalDto, CartDto, CreateSaleDto, ModifySaleDto, PosAuthorityDto, ProductQuery, SaleQuery, TierDto } from './sales.dto';
 import type { ReasonDto } from './dto';
 import { guardBlind } from './cash-book';
@@ -131,8 +131,7 @@ export class PosSalesService {
         operatorId: actor(current), number: (opening.latest ?? 0) + 1, customerId: input.customerId, buyerId: input.buyerId,
         cart: this.persistCart(input), reason: input.reason === undefined ? null : safePosNote(input.reason) } });
       await this.saveLines(db, current, sale.id, priced.lines);
-      await posAudit(db, current, 'PosSale', sale.id, 'sale.create', { total: sale.total.toFixed(2), revision: sale.revision });
-      return saleView(sale);
+      return auditedResult(current, sale.id, 'sale.create', { total: sale.total.toFixed(2), revision: sale.revision }, saleView(sale));
     }, 'sequence');
   }
 

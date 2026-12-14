@@ -10,7 +10,8 @@ import { InventoryLedger } from '../src/inventory/ledger';
 import { ProvisionService } from '../src/organization/provision.service';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { Decimal } from '../src/products/values';
-import { combineTimings, posTimingsEnabled, takePosTimings } from '../src/pos/timings';
+import { combineTimings, posTimingsEnabled, recordPosTiming, takePosTimings } from '../src/pos/timings';
+import { observeHttp } from './pos-http-probe';
 import { openPosProcess } from './pos-process';
 
 const url = process.env.POS_TEST_DATABASE_URL;
@@ -41,6 +42,7 @@ describe.skipIf(!url)('PDV HTTP', () => {
   let activeSession: string;
   let db: PrismaService['database'];
   const reason = { reason: 'Teste operacional' };
+  let probe: ReturnType<typeof observeHttp> | undefined;
 
   async function actor() {
     const email = randomUUID() + '@example.test';
@@ -50,14 +52,27 @@ describe.skipIf(!url)('PDV HTTP', () => {
   }
 
   function request(route: string, method: string, data?: object, who = owner, key: string = randomUUID(), endpoint = base) {
+    const at = probe ? performance.now() : 0;
+    const body = data === undefined ? undefined : JSON.stringify(data);
+    if (probe) recordPosTiming('client.stringify', performance.now() - at);
+    probe?.start();
     return fetch(endpoint + route, { method, headers: { Authorization: 'Bearer ' + who.accessToken, 'Content-Type': 'application/json',
-      'Idempotency-Key': key }, body: data === undefined ? undefined : JSON.stringify(data) });
+      'Idempotency-Key': key }, body });
   }
 
   async function call<T = { id: string }>(route: string, method: string, status: number, data?: object, who = owner, key?: string, endpoint?: string) {
+    const at = probe ? performance.now() : 0;
     const response = await request(route, method, data, who, key, endpoint);
+    const received = probe ? performance.now() : 0;
+    probe?.resume(received);
     const result = await response.json();
+    const parsed = probe ? performance.now() : 0;
     expect(response.status, method + ' ' + route + ' ' + (response.status === status ? '' : JSON.stringify(result))).toBe(status);
+    if (probe) {
+      recordPosTiming('client.assert', performance.now() - parsed);
+      recordPosTiming('client.json', parsed - received);
+      recordPosTiming('client.fetch', received - at);
+    }
     return result as T;
   }
 
@@ -1418,6 +1433,7 @@ describe.skipIf(!url)('PDV HTTP', () => {
         const before = await sqlSnapshot();
         takePosTimings();
         if (posTimingsEnabled() && 'metrics' in replica) await replica.metrics();
+        if (count === 1 && posTimingsEnabled() && process.env.POS_HTTP_PROBE === '1') probe = observeHttp();
         const start = performance.now();
         const other = count === 20 ? [
           post(pos, 'returns/' + concurrentReturn.id + '/approve', reason, reviewerOfFinance),
@@ -1442,6 +1458,8 @@ describe.skipIf(!url)('PDV HTTP', () => {
         })), Promise.all(other)]);
         const completed = waves.flat();
         const elapsedMs = performance.now() - start;
+        probe?.close();
+        probe = undefined;
         const local = takePosTimings();
         const remote = 'metrics' in replica ? await replica.metrics() as { timings: typeof local } : undefined;
         const after = await sqlSnapshot();
@@ -1503,7 +1521,11 @@ describe.skipIf(!url)('PDV HTTP', () => {
           expect.soft(salesPerSec, `Vazão sustentada com ${count} caixas`).toBeGreaterThanOrEqual(5);
         }
       }
-    } finally { await replica.close(); }
+    } finally {
+      probe?.close();
+      probe = undefined;
+      await replica.close();
+    }
     const cutBranch = await post(root, '/branches', { code: 'CORTE', name: 'Filial de carga', address: 'Endereço sintético' });
     const branchRoot = root + '/branches/' + cutBranch.id;
     const branchFinance = branchRoot + '/finance/';
@@ -1574,4 +1596,111 @@ describe.skipIf(!url)('PDV HTTP', () => {
     await post(branchFinance, 'external-receivables/' + legacy.id + '/' + legacyPix.id + '/settle',
       { date: today, reference: 'PIX-LEGADO-LIQ', gross: '2', fee: '0', description: 'Saldo conciliado' });
   }, 150_000 + financeLoadSeconds * 4000);
+
+  it('isola recursos de estoque e ordena carrinhos concorrentes entre processos', async () => {
+    const root = (await app.getUrl()) + '/api/v1/companies/' + company;
+    const post = <T = { id: string }>(path: string, data: object, endpoint = base, user = owner) =>
+      call<T>(path, 'POST', 201, data, user, undefined, endpoint);
+    const second = await post('/branches', { name: 'Filial paralela', code: 'PAR', address: 'Rua teste' }, root);
+    const category = await post('/categories', { code: 'SIM', name: 'Simultâneos' }, root);
+    const units = await call<{ data: { id: string; code: string }[] }>('/units', 'GET', 200, undefined, owner, undefined, root);
+    const products = [];
+    for (const sku of ['SIM-A', 'SIM-B', 'SIM-C']) {
+      const item = await post('/products', { internalCode: sku, sku, name: sku, posDescription: sku, kind: 'STANDARD',
+        baseUnitId: units.data.find((unit) => unit.code === 'KG')!.id, categoryId: category.id, sellingMode: 'WEIGHT' }, root);
+      await call('/products/' + item.id + '/pricing', 'PATCH', 200, { price: '20.00', reason: reason.reason }, owner, undefined, root);
+      await stock(sku === 'SIM-C' ? '0.100' : '50', item.id);
+      products.push(item.id);
+    }
+    const [a, b, scarce] = products;
+    const role = await db.role.findFirstOrThrow({ where: { companyId: company, kind: 'CASHIER' } });
+    const replica = await openReplica();
+    try {
+      const remote = base.replace(await app.getUrl(), replica.url);
+      const sibling = remote.replace('/' + branch + '/pos/', '/' + second.id + '/pos/');
+      await post('entries', { productId: a, quantity: '5', cost: '9', justification: 'Filial paralela' },
+        sibling.replace(/pos\/$/, 'inventory/'));
+      const stations = await Promise.all([base, base, remote, sibling].map(async (endpoint, i) => {
+        const user = await actor();
+        const name = 'Paralelo ' + i;
+        await post('/employees', { userId: user.id, name,
+          access: { branchIds: [i === 3 ? second.id : branch], roleIds: [role.id] } }, root);
+        const terminal = await post('terminals', { name }, endpoint);
+        const session = await post('sessions', { terminalId: terminal.id, opening: '0' }, endpoint, user);
+        return { endpoint, user, sessionId: session.id };
+      }));
+      await call('payment-policy', 'PUT', 200, { ...reason, enabled: ['CASH', 'PIX'], maxInstallments: 1, minimumInstallment: '1' });
+      const provider = await post('payment-providers', { code: 'SIM-PIX', name: 'PIX paralelo', merchantRef: 'SIM',
+        terminalRef: 'SIM', methods: ['PIX'], brands: [] });
+      const cart = async (index: number, ids: string[]) => {
+        const { sessionId, endpoint, user } = stations[index];
+        const sale = await post<{ id: string; revision: number; total: string }>('sales', {
+          sessionId, items: ids.map((productId) => ({ productId, quantity: '0.100' })),
+        }, endpoint, user);
+        const send = (action: string, data: object, who: typeof owner = user) => post(salePath(sale.id, action), data, endpoint, who);
+        const revision = { revision: sale.revision };
+        return {
+          sale, prepare: () => send('prepare', revision),
+          tryPrepare: () => request(salePath(sale.id, 'prepare'), 'POST', revision, user, undefined, endpoint),
+          cancel: () => send('cancel-prepared', reason, owner),
+          finish: async (mixed = false) => {
+            if (mixed) {
+              const payment = await send('payments', { kind: 'PIX', value: '1', providerId: provider.id });
+              await send('payments/' + payment.id + '/confirm', { ...reason, externalReference: randomUUID() }, owner);
+            }
+            const value = new Decimal(sale.total).minus(mixed ? 1 : 0).toFixed(2);
+            await send('payments', { kind: 'CASH', value, tendered: value });
+            await send('finalize', revision);
+            expect(await db.posAllocation.count({ where: { companyId: company, saleId: sale.id, issuedId: { not: null } } })).toBe(ids.length);
+          },
+        };
+      };
+      const pair = await Promise.all([cart(0, [a]), cart(1, [b]), cart(3, [a])]);
+      let blocked: Promise<Response> | undefined;
+      try {
+        // A real PostgreSQL lock holds product A in the first branch. B in the
+        // same process and A in the second branch must finish before release.
+        await db.$transaction(async (tx) => {
+          const [holder] = await tx.$queryRaw<{ pid: number }[]>`
+            SELECT pg_backend_pid() AS pid, pg_advisory_xact_lock(hashtext(${company + ':' + branch}), hashtext(${a}))::text`;
+          blocked = pair[0].tryPrepare();
+          await vi.waitFor(async () => {
+            const [row] = await db.$queryRaw<{ waiting: boolean }[]>`
+              SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                AND wait_event = 'advisory' AND ${holder.pid}::int = ANY(pg_blocking_pids(pid))) AS waiting`;
+            expect(row.waiting).toBe(true);
+          }, { interval: 20, timeout: 1000 });
+          await Promise.all([pair[1].prepare(), pair[2].prepare()]);
+          expect(await tx.posAllocation.count({ where: { companyId: company, saleId: pair[0].sale.id } })).toBe(0);
+        });
+        expect((await blocked)?.status).toBe(201);
+      } finally { await blocked?.catch(() => undefined); }
+      await Promise.all(pair.map((x) => x.finish()));
+      const opposing = await Promise.all([cart(0, [a, b]), cart(2, [b, a])]);
+      await Promise.all(opposing.map((x) => x.prepare()));
+      await Promise.all(opposing.map((x) => x.finish(true)));
+      const release = await cart(0, [a]);
+      await release.prepare();
+      const next = await cart(2, [a]);
+      await Promise.all([release.cancel(), next.prepare()]);
+      await next.cancel();
+      const expired = await cart(0, [b]);
+      await expired.prepare();
+      await db.posSale.update({ where: { companyId_branchId_id: { companyId: company, branchId: branch, id: expired.sale.id } },
+        data: { preparedUntil: new Date(Date.now() - 1000) } });
+      const competitors = await Promise.all([cart(0, [scarce]), cart(1, [scarce]), cart(2, [scarce])]);
+      const outcomes = await Promise.all(competitors.map((x) => x.tryPrepare()));
+      expect(outcomes.map((response) => response.status).sort()).toEqual([201, 409, 409]);
+      await competitors[outcomes.findIndex((response) => response.ok)].finish();
+      expect(await db.posAllocation.count({ where: { companyId: company, saleId: expired.sale.id, releasedAt: { not: null } } })).toBe(1);
+      const rows = await db.stockPosition.findMany({ where: { companyId: company, productId: { in: products } } });
+      expect(rows).toHaveLength(4);
+      for (const row of rows) {
+        expect(row.reserved.isZero()).toBe(true);
+        expect(row.free.toFixed(3)).toBe(row.branchId === second.id ? '4.900' : row.productId === scarce ? '0.000' : '49.700');
+      }
+      const actions = await db.auditEvent.findMany({ where: { companyId: company, entityId: pair[0].sale.id }, select: { action: true } });
+      expect(actions.map((x) => x.action).sort()).toEqual(['pos.payment.record', 'pos.sale.completed', 'pos.sale.create', 'pos.sale.prepared']);
+    } finally { await replica.close(); }
+  }, 60_000);
 });

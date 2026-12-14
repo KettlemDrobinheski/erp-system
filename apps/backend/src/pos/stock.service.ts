@@ -61,7 +61,7 @@ export class PosStockService {
       orderBy: [{ positionId: 'asc' }, { id: 'asc' }] });
   }
 
-  async consume(db: Db, ctx: PosContext, saleId: string, items: Pick<PosSaleItem, 'id' | 'tracked' | 'baseQuantity'>[]) {
+  async consume(db: Db, ctx: PosContext, saleId: string, items: Pick<PosSaleItem, 'id' | 'productId' | 'tracked' | 'baseQuantity'>[]) {
     const active = await this.live(db, ctx, saleId);
     for (const item of items.filter((item) => item.tracked)) {
       const held = active.filter((row) => row.itemId === item.id).reduce((sum, row) => sum.plus(row.quantity), new Decimal(0));
@@ -73,6 +73,9 @@ export class PosStockService {
     const issuedCosts: (Prisma.Decimal | null)[] = [];
     for (const allocation of active) {
       const pos = await this.issuePosition(op, allocation);
+      if (!items.some((item) => item.id === allocation.itemId && item.productId === pos.productId && item.tracked)) {
+        throw new ConflictException('Produto da reserva inconsistente.');
+      }
       if (await this.expired(op, pos, today)) throw new ConflictException('Lote indisponível. Recupere o pagamento.');
       const movement = await this.ledger.post(op, pos, { type: 'SALE', baseQuantity: allocation.quantity,
         delta: { reserved: allocation.quantity.negated() }, reason: 'POS' });

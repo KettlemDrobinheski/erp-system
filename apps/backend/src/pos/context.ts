@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, createParamDecorator, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type { BeforeApplicationShutdown, ExecutionContext } from '@nestjs/common';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Prisma, type PosSale } from '../generated/prisma/client';
 import type { PermissionKey } from '../organization/permissions';
 import { AuthorizationService, type TenantContext } from '../organization/authorization';
@@ -8,15 +8,17 @@ import { audit } from '../organization/audit';
 import { PrismaService } from '../prisma/prisma.service';
 import { measurePos, measureSync, posTimingsEnabled, recordPosTiming } from './timings';
 import { PosOverloadedException } from './http-errors';
+import { admitStock, lockProducts, RetryCompanyStock } from './stock-lock';
 
 export type Db = Prisma.TransactionClient;
-export interface PosContext { tenant: TenantContext; branchId: string }
+interface SaleAudit { entityId: string; action: string; changes: Prisma.InputJsonObject }
+export interface PosContext { tenant: TenantContext; branchId: string; lockProducts?: () => Promise<void>; finalAudit?: SaleAudit }
 interface WriteLane { tail: Promise<unknown>; pending: number }
 interface CompanyWrites { pending: number; lanes: Map<number, WriteLane> }
 type PaymentSale = Pick<PosSale, 'id' | 'sessionId' | 'operatorId' | 'state' | 'preparedUntil' | 'total'>;
 export type LockedSale = PaymentSale & Pick<PosSale, 'companyId' | 'customerId' | 'buyerId' | 'revision'
   | 'subtotal' | 'discounts' | 'surcharge' | 'cart' | 'approvedRevision' | 'approvedById' | 'approvalUntil'>;
-type SharedWrite = { resource: 'sequence' } | { resource: 'stock' } | { resource: 'payment'; saleId: string };
+type SharedWrite = { resource: 'sequence' } | { resource: 'stock'; saleId: string } | { resource: 'payment'; saleId: string };
 export const CurrentPos = createParamDecorator((_: unknown, context: ExecutionContext): PosContext => {
   const request = context.switchToHttp().getRequest<{ tenant: TenantContext; params: { branchId: string } }>();
   return { tenant: request.tenant, branchId: request.params.branchId.toLowerCase() };
@@ -45,8 +47,8 @@ export class PosScope implements BeforeApplicationShutdown {
   }
 
   write<T extends Prisma.InputJsonObject>(ctx: PosContext, permission: PermissionKey, key: string | undefined, action: string,
-    payload: object, execute: (db: Db, current: PosContext) => Promise<T>, resource?: 'sequence' | 'stock'): Promise<T> {
-    return this.runWrite(ctx, permission, key, action, payload, execute, resource && { resource });
+    payload: object, execute: (db: Db, current: PosContext) => Promise<T>, resource?: 'sequence' | { resource: 'stock'; saleId: string }): Promise<T> {
+    return this.runWrite(ctx, permission, key, action, payload, execute, resource === 'sequence' ? { resource } : resource);
   }
 
   async lockSale(db: Db, ctx: PosContext, saleId: string) {
@@ -91,8 +93,8 @@ export class PosScope implements BeforeApplicationShutdown {
     const lane = shared?.resource === 'payment' ? Number.parseInt(shared.saleId[0], 16) % 4
       : shared?.resource === 'stock' ? -2 : shared?.resource === 'sequence' ? -3 : -1;
     let acquiredAt: number | undefined;
-    const write = () => this.auth.write(ctx.tenant, permission, async (db, tenant) => {
-      const current = { ...ctx, tenant };
+    const write = (exclusive = false) => this.auth.write(ctx.tenant, permission, async (db, tenant) => {
+      const current: PosContext = { branchId: ctx.branchId, tenant };
       if (shared) {
         // The command key is company-wide, even when it refers to another sale.
         const commandKey = 'erp.pos.command:' + tenant.companyId + ':' + key;
@@ -105,7 +107,10 @@ export class PosScope implements BeforeApplicationShutdown {
         await this.activeBranch(db, current);
       }
       const where = { companyId_key: { companyId: tenant.companyId, key } };
-      const record = await measurePos('pos.idempotency.lookup', () => db.posCommand.findUnique({ where, select: { actorId: true, fingerprint: true, result: true } }));
+      const admission = shared?.resource === 'stock' ? await measurePos('pos.stock.admission', () =>
+        admitStock(db, current, shared.saleId, key, exclusive)) : undefined;
+      const record = admission ? admission.record : await measurePos('pos.idempotency.lookup', () =>
+        db.posCommand.findUnique({ where, select: { actorId: true, fingerprint: true, result: true } }));
       if (record) {
         if (record.actorId !== tenant.actor.user.id || record.fingerprint !== fingerprint) {
           throw new ConflictException('Chave de idempotência já usada.');
@@ -116,22 +121,49 @@ export class PosScope implements BeforeApplicationShutdown {
         }
         return record.result as unknown as T;
       }
-      if (shared && shared.resource !== 'payment') {
-        // A sequência é por filial. Baixa e reserva compartilham estoque e crédito na empresa.
-        const resource = shared.resource === 'stock' ? tenant.companyId : tenant.companyId + ':' + current.branchId;
-        const lockKey = 'erp.pos.' + shared.resource + ':' + resource;
-        await measurePos('pos.' + shared.resource + '.lock', () =>
+      if (shared?.resource === 'stock') {
+        if (admission?.granular) {
+          current.lockProducts = async () => {
+            await measurePos('pos.stock.lock', () => lockProducts(db, current, shared.saleId));
+            if (posTimingsEnabled()) acquiredAt = performance.now();
+            current.lockProducts = undefined;
+          };
+        } else if (posTimingsEnabled()) acquiredAt = performance.now();
+      } else if (shared?.resource === 'sequence') {
+        const lockKey = 'erp.pos.sequence:' + tenant.companyId + ':' + current.branchId;
+        await measurePos('pos.sequence.lock', () =>
           db.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))::text`);
-        if (shared.resource === 'stock' && posTimingsEnabled()) acquiredAt = performance.now();
       }
       const result = await measurePos('pos.' + action, () => execute(db, current));
-      await measurePos('pos.idempotency.save', () => db.posCommand.create({ data: { ...where.companyId_key, branchId: current.branchId, actorId: tenant.actor.user.id, fingerprint, result } }));
+      if (current.lockProducts) throw new Error('Comando de estoque sem bloqueio dos produtos.');
+      const event = current.finalAudit;
+      if (event) {
+        // The command depends on the audit INSERT. A failure in either rolls back both.
+        const inserted = await measurePos('pos.audit-command.save', () => db.$executeRaw`
+          WITH logged AS (
+            INSERT INTO "AuditEvent" (id, "actorId", "companyId", "branchId", action, entity, "entityId", changes)
+            VALUES (${randomUUID()}::uuid, ${actor(current)}::uuid, ${tenant.companyId}::uuid, ${current.branchId}::uuid,
+              ${'pos.' + event.action}, 'PosSale', ${event.entityId}::uuid, ${JSON.stringify(event.changes)}::jsonb)
+            RETURNING "companyId", "branchId", "actorId"
+          )
+          INSERT INTO "PosCommand" ("companyId", "branchId", "actorId", key, fingerprint, result)
+          SELECT "companyId", "branchId", "actorId", ${key}, ${fingerprint}, ${JSON.stringify(result)}::jsonb FROM logged`);
+        if (inserted !== 1) throw new Error('Falha no registro do comando auditado.');
+      } else {
+        await measurePos('pos.idempotency.save', () => db.posCommand.create({ data: { ...where.companyId_key, branchId: current.branchId,
+          actorId: tenant.actor.user.id, fingerprint, result }, select: { key: true } }));
+      }
       return result;
     }, ctx.branchId, shared ? 'shared' : 'exclusive');
     return this.enqueueWrite(ctx.tenant.companyId, lane, () => {
-      if (!posTimingsEnabled() || shared?.resource !== 'stock') return write();
-      return write().finally(() => {
+      if (shared?.resource !== 'stock') return write();
+      const attempt = (exclusive: boolean) => write(exclusive).finally(() => {
         if (acquiredAt !== undefined) recordPosTiming('pos.stock.held-estimate', performance.now() - acquiredAt);
+        acquiredAt = undefined;
+      });
+      return attempt(false).catch((error) => {
+        if (!(error instanceof RetryCompanyStock)) throw error;
+        return attempt(true);
       });
     });
   }
@@ -142,6 +174,9 @@ export class PosScope implements BeforeApplicationShutdown {
     const unavailable = () => new PosOverloadedException();
     const queue = this.writes.get(companyId) ?? { lanes: new Map<number, WriteLane>(), pending: 0 };
     if (this.stopping || queue.pending >= 64) throw unavailable();
+    // Two bounded workers per company. Correctness is enforced by PostgreSQL
+    // across workers AND processes, never by the local queue.
+    if (laneId === -2 && (queue.lanes.get(-2)?.pending ?? 0) > (queue.lanes.get(-4)?.pending ?? 0)) laneId = -4;
     const lane = queue.lanes.get(laneId) ?? { tail: Promise.resolve(), pending: 0 };
     queue.pending++;
     lane.pending++;
@@ -160,7 +195,7 @@ export class PosScope implements BeforeApplicationShutdown {
       clearTimeout(timer);
       if (this.stopping || performance.now() >= deadline) throw unavailable();
       recordPosTiming('pos.queue.wait', performance.now() - queuedAt);
-      const resource = laneId === -1 ? 'exclusive' : laneId === -2 ? 'stock' : laneId === -3 ? 'sequence' : 'payment';
+      const resource = laneId === -1 ? 'exclusive' : laneId === -2 || laneId === -4 ? 'stock' : laneId === -3 ? 'sequence' : 'payment';
       recordPosTiming('pos.queue.' + resource + '.wait', performance.now() - queuedAt);
       return operation();
     }).finally(() => {
@@ -191,9 +226,20 @@ export async function session(db: Db, ctx: PosContext, id: string, state?: 'OPEN
 export const own = (ctx: PosContext, operatorId: string) => {
   if (measureSync('pos.operator.check', () => actor(ctx) !== operatorId)) throw new ForbiddenException('Operação restrita ao operador da sessão.');
 };
-export const posAudit = (db: Db, ctx: PosContext, entity: string, entityId: string, action: string, changes: Prisma.InputJsonObject = {}) => {
+function safeChanges(changes: Prisma.InputJsonObject) {
   const safe = { ...changes };
   if (typeof safe.reason === 'string') safe.reason = safePosNote(safe.reason);
+  return safe;
+}
+// Only for the terminal event of a command. Intermediate audits stay in order.
+export function auditedResult<T extends Prisma.InputJsonObject>(ctx: PosContext, entityId: string, action: string,
+  changes: Prisma.InputJsonObject, result: T): T {
+  if (ctx.finalAudit) throw new Error('Auditoria final duplicada.');
+  ctx.finalAudit = { entityId, action, changes: safeChanges(changes) };
+  return result;
+}
+export const posAudit = (db: Db, ctx: PosContext, entity: string, entityId: string, action: string, changes: Prisma.InputJsonObject = {}) => {
+  const safe = safeChanges(changes);
   return measurePos('pos.audit', () => audit(db, { ...scopeKey(ctx), actorId: actor(ctx), entity, entityId, action: 'pos.' + action, changes: safe }));
 };
 export const safePosNote = (value: string) => value
