@@ -14,6 +14,8 @@ export interface PosContext { tenant: TenantContext; branchId: string }
 interface WriteLane { tail: Promise<unknown>; pending: number }
 interface CompanyWrites { pending: number; lanes: Map<number, WriteLane> }
 type PaymentSale = Pick<PosSale, 'id' | 'sessionId' | 'operatorId' | 'state' | 'preparedUntil' | 'total'>;
+export type LockedSale = PaymentSale & Pick<PosSale, 'companyId' | 'customerId' | 'buyerId' | 'revision'
+  | 'subtotal' | 'discounts' | 'surcharge' | 'cart' | 'approvedRevision' | 'approvedById' | 'approvalUntil'>;
 type SharedWrite = { resource: 'sequence' } | { resource: 'stock' } | { resource: 'payment'; saleId: string };
 export const CurrentPos = createParamDecorator((_: unknown, context: ExecutionContext): PosContext => {
   const request = context.switchToHttp().getRequest<{ tenant: TenantContext; params: { branchId: string } }>();
@@ -56,6 +58,25 @@ export class PosScope implements BeforeApplicationShutdown {
     return sale;
   }
 
+  // Sessões são alteradas sob o bloqueio exclusivo da empresa. Bloqueie apenas a venda,
+  // mantendo a mesma ordem de recursos da preparação e da conclusão.
+  async lockOperatorSale(db: Db, ctx: PosContext, saleId: string) {
+    type Row = LockedSale & { sessionState: string; sessionOperator: string };
+    const [sale] = await measurePos('pos.sale.row-lock', () => db.$queryRaw<Row[]>`
+      SELECT s."companyId", s.id, s."sessionId", s."operatorId", s.state::text, s."preparedUntil", s.total,
+        s."customerId", s."buyerId", s.revision, s.subtotal, s.discounts, s.surcharge, s.cart,
+        s."approvedRevision", s."approvedById", s."approvalUntil", t.state::text AS "sessionState", t."operatorId" AS "sessionOperator"
+      FROM "PosSale" s
+      JOIN "PosSession" t ON (t."companyId", t."branchId", t.id) = (s."companyId", s."branchId", s."sessionId")
+      WHERE s."companyId" = ${ctx.tenant.companyId}::uuid AND s."branchId" = ${ctx.branchId}::uuid
+        AND s.id = ${saleId}::uuid FOR UPDATE OF s`);
+    if (!sale) throw new NotFoundException('Venda indisponível.');
+    if (sale.sessionState !== 'OPEN') throw new ConflictException('Sessão fora do estado necessário.');
+    own(ctx, sale.sessionOperator);
+    own(ctx, sale.operatorId);
+    return sale;
+  }
+
   recordPayment<T extends Prisma.InputJsonObject>(ctx: PosContext, saleId: string, key: string | undefined,
     payment: object, execute: (db: Db, current: PosContext, sale: PaymentSale) => Promise<T>): Promise<T> {
     return this.runWrite(ctx, 'pos.payments.record', key, 'payment.record', { ...payment, id: saleId },
@@ -70,15 +91,19 @@ export class PosScope implements BeforeApplicationShutdown {
       : shared?.resource === 'stock' ? -2 : shared?.resource === 'sequence' ? -3 : -1;
     return this.enqueueWrite(ctx.tenant.companyId, lane, () => this.auth.write(ctx.tenant, permission, async (db, tenant) => {
       const current = { ...ctx, tenant };
-      await this.activeBranch(db, current);
       if (shared) {
         // The command key is company-wide, even when it refers to another sale.
         const commandKey = 'erp.pos.command:' + tenant.companyId + ':' + key;
-        await measurePos('pos.command-lock', () =>
-          db.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${commandKey}, 0))::text`);
+        const [branch] = await measurePos('pos.command-lock', () => db.$queryRaw<{ id: string }[]>`
+          SELECT pg_advisory_xact_lock(hashtextextended(${commandKey}, 0))::text, id
+          FROM "Branch" WHERE "companyId" = ${tenant.companyId}::uuid AND id = ${current.branchId}::uuid
+            AND "disabledAt" IS NULL`);
+        if (!branch) throw new NotFoundException('Filial indisponível.');
+      } else {
+        await this.activeBranch(db, current);
       }
       const where = { companyId_key: { companyId: tenant.companyId, key } };
-      const record = await db.posCommand.findUnique({ where });
+      const record = await db.posCommand.findUnique({ where, select: { actorId: true, fingerprint: true, result: true } });
       if (record) {
         if (record.actorId !== tenant.actor.user.id || record.fingerprint !== fingerprint) {
           throw new ConflictException('Chave de idempotência já usada.');

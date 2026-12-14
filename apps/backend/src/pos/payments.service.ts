@@ -1,3 +1,4 @@
+import { measurePos } from './timings';
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import type { PosPaymentKind, PosPayment, PosSale, PosSaleItem } from '../generated/prisma/client';
@@ -108,9 +109,7 @@ export class PosPaymentsService {
 
   prepare(ctx: PosContext, id: string, input: RevisionDto, key?: string) {
     return this.scope.write(ctx, 'pos.payments.record', key, 'sale.prepare', { id, ...input }, async (db, current) => {
-      await this.scope.lockSale(db, current, id);
-      const sale = await getSale(db, current, id);
-      await saleOperator(db, current, sale);
+      const sale = await this.scope.lockOperatorSale(db, current, id);
       if (sale.state !== 'DRAFT' || sale.revision !== input.revision) throw new ConflictException('Revisão indisponível.');
       const expired = await db.posSale.findMany({ where: { ...scopeKey(current), state: 'PAYMENT_PENDING', preparedUntil: { lte: new Date() } },
         take: 4, orderBy: { preparedUntil: 'asc' } });
@@ -119,8 +118,8 @@ export class PosPaymentsService {
         await this.expire(db, current, item);
       }
       await this.sales.assertCommercial(db, current, sale);
-      const items = await this.sales.verifyPrices(db, current, sale);
-      await this.stock.reserve(db, current, id, items);
+      const { items, activeProducts } = await this.sales.verifyPrices(db, current, sale);
+      await measurePos('pos.stock.reserve', () => this.stock.reserve(db, current, id, items, activeProducts));
       const preparedUntil = new Date(Math.min(Date.now() + reservedMs, sale.approvalUntil?.getTime() ?? Infinity));
       await db.posSale.update({ where: localKey(current, id), data: { state: 'PAYMENT_PENDING', preparedUntil } });
       await posAudit(db, current, 'PosSale', id, 'sale.prepared', { revision: sale.revision, total: sale.total.toFixed(2) });
@@ -150,13 +149,14 @@ export class PosPaymentsService {
       const paid = await db.posPayment.findMany({ where: { ...scope, saleId: id, state: { in: ['PENDING', 'INTERNAL', 'MANUAL_CONFIRMED'] } },
         select: { kind: true, amount: true } });
       if (paid.length >= 12) throw new ConflictException('Limite de pagamentos atingido.');
-      const store = await db.posCreditReservation.findUnique({ where: creditKey(current, id) });
+      const store = await db.posCreditReservation.findUnique({ where: creditKey(current, id),
+        select: { releasedAt: true, consumedAt: true, amount: true } });
       const credit = store && !store.releasedAt && !store.consumedAt ? store.amount : zero;
       if (paid.reduce((sum, payment) => sum.plus(payment.amount), credit).plus(amount).gt(sale.total)) {
         throw new ConflictException('Pagamentos excedem o total.');
       }
       if (voucherKinds.includes(input.kind)) {
-        const rows = await this.items(db, current, id);
+        const rows = await db.posSaleItem.findMany({ where: { ...scope, saleId: id }, select: { productId: true, total: true } });
         const eligible = rows.filter((line) => settings.vouchers.includes(line.productId)).reduce((sum, row) => sum.plus(row.total), zero);
         const existing = paid.filter((p) => voucherKinds.includes(p.kind)).reduce((sum, p) => sum.plus(p.amount), zero);
         if (existing.plus(amount).gt(eligible)) throw new ConflictException('Produtos sem elegibilidade para vale.');
@@ -239,21 +239,23 @@ export class PosPaymentsService {
 
   finalize(ctx: PosContext, id: string, input: RevisionDto, key?: string) {
     return this.scope.write(ctx, 'pos.sales.complete', key, 'sale.completed', { id, ...input }, async (db, current) => {
-      await this.scope.lockSale(db, current, id);
-      const sale = await getSale(db, current, id);
-      await saleOperator(db, current, sale);
+      const sale = await this.scope.lockOperatorSale(db, current, id);
       this.ready(sale);
       if (sale.revision !== input.revision) throw new ConflictException('Revisão da venda incompatível.');
       await this.sales.assertCommercial(db, current, sale);
       const scope = scopeKey(current);
-      const payments = await db.posPayment.findMany({ where: { ...scope, saleId: id, state: { notIn: ['REJECTED', 'REFUNDED'] } } });
+      const payments = await db.posPayment.findMany({
+        where: { ...scope, saleId: id, state: { notIn: ['REJECTED', 'REFUNDED'] } },
+        select: { id: true, state: true, kind: true, amount: true, schedule: true },
+      });
       if (payments.some((p) => !validPayments.some((state) => state === p.state))) throw new ConflictException('Existem pagamentos pendentes.');
       const credit = await this.credit.consume(db, current, sale);
       if (!payments.reduce((sum, row) => sum.plus(row.amount), credit ?? zero).eq(sale.total)) {
         throw new ConflictException('Pagamentos não totalizam a venda.');
       }
-      const items = await this.items(db, current, id);
-      const issuedCosts = await this.stock.consume(db, current, id, items);
+      const items = await db.posSaleItem.findMany({ where: { ...scope, saleId: id },
+        select: { id: true, tracked: true, baseQuantity: true } });
+      const issuedCosts = await measurePos('pos.stock.consume', () => this.stock.consume(db, current, id, items));
       const cash = payments.filter((payment) => payment.kind === 'CASH').reduce((sum, payment) => sum.plus(payment.amount), zero);
       if (cash.gt(0)) await cashMovement(db, current, { sessionId: sale.sessionId, originId: sale.id, kind: 'SALE', amount: cash, reason: 'Venda concluída' });
       const row = await db.posSale.update({ where: localKey(current, id), data: { state: 'COMPLETED', completedAt: new Date(), preparedUntil: null,

@@ -28,9 +28,22 @@ export function takePosTimings() {
   const result = Object.fromEntries([...measurements].map(([name, metric]) => {
     let count = 0;
     const p95 = metric.bins.findIndex((bin) => (count += bin) >= Math.ceil(metric.count * 0.95));
-    return [name, { count: metric.count, averageMs: Number((metric.total / metric.count).toFixed(2)),
+    return [name, { count: metric.count, totalMs: metric.total, averageMs: Number((metric.total / metric.count).toFixed(2)),
       p95UpperMs: boundaries[p95] ?? Math.ceil(metric.max), maxMs: Math.ceil(metric.max) }];
   }));
   measurements.clear();
   return result;
+}
+
+export function combineTimings(...reports: ReturnType<typeof takePosTimings>[]) {
+  const combined: Record<string, { count: number; totalMs: number; maxMs: number }> = {};
+  for (const report of reports) {
+    for (const [name, metric] of Object.entries(report)) {
+      const sum = combined[name] ??= { count: 0, totalMs: 0, maxMs: 0 };
+      sum.count += metric.count;
+      sum.totalMs += metric.totalMs;
+      sum.maxMs = Math.max(sum.maxMs, metric.maxMs);
+    }
+  }
+  return combined;
 }

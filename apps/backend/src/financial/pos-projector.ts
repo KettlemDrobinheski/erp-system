@@ -1,5 +1,6 @@
+import { measurePos } from '../pos/timings';
 import { ConflictException, Inject, Injectable } from '@nestjs/common';
-import { Prisma, type FinancialPosEventKind, type PosCashMovement, type PosRefund, type PosReturn, type PosSale } from '../generated/prisma/client';
+import { Prisma, type FinancialPosEventKind, type PosCashMovement, type PosPayment, type PosRefund, type PosReturn, type PosSale } from '../generated/prisma/client';
 import { FinancialJournalService, type FinancialAddress, type JournalLine } from './journal.service';
 import { reallocatedCredit } from './credit-refund.service';
 
@@ -61,7 +62,7 @@ export class FinancialPosProjector {
   }
 
   async sale(db: Tx, sale: PosSale, actorId: string, replay = false, completed?: {
-    payments: Awaited<ReturnType<Tx['posPayment']['findMany']>>;
+    payments: Pick<PosPayment, 'id' | 'kind' | 'amount' | 'schedule'>[];
     issuedCosts: (Prisma.Decimal | null)[];
     untracked: boolean;
   }) {
@@ -73,6 +74,7 @@ export class FinancialPosProjector {
     const where = { ...address, saleId: sale.id };
     const payments = completed?.payments ?? await db.posPayment.findMany({
       where: { ...where, state: { in: ['INTERNAL', 'MANUAL_CONFIRMED'] } },
+      select: { id: true, kind: true, amount: true, schedule: true },
     });
     const cash = payments.filter((p) => p.kind === 'CASH').reduce((a, p) => a.plus(p.amount), zero);
     const credit = !completed || sale.customerId
@@ -80,10 +82,10 @@ export class FinancialPosProjector {
     const externals = payments.filter((p) => p.kind !== 'STORE_CREDIT' && p.kind !== 'CASH');
     const external = externals.reduce((a, p) => a.plus(p.amount), zero);
     if (!cash.plus(external).plus(credit?.original ?? zero).eq(sale.total)) throw new ConflictException('Composição financeira da venda inconsistente.');
-    const journalId = await this.book(db, address, actorId, effectiveDate, cash.gt(0), 'Receita de venda PDV', [
+    const journalId = await measurePos('finance.revenue', () => this.book(db, address, actorId, effectiveDate, cash.gt(0), 'Receita de venda PDV', [
       entry('DEBIT', cash, m.assetCategoryId, m.cashAccountId), entry('DEBIT', external, m.assetCategoryId, m.externalAccountId),
       entry('DEBIT', credit?.original ?? zero, m.creditCategoryId), entry('CREDIT', sale.total, m.revenueCategoryId),
-    ]);
+    ]));
     if (credit && journalId) await db.financialTitle.create({ data: {
       ...address, posCreditSaleId: sale.id, kind: 'RECEIVABLE', customerId: credit.customerId,
       reference: 'POS:' + sale.id, description: 'Crediário de venda PDV', amount: credit.original,
@@ -103,8 +105,8 @@ export class FinancialPosProjector {
     const untracked = completed?.untracked ?? (await db.posSaleItem.count({ where: { ...where, tracked: false } })) > 0;
     const rawCost = issuedCosts.reduce<Prisma.Decimal>((sum, value) => sum.plus(value?.toString() ?? '0'), new CostDecimal(0));
     const cost = cents(rawCost);
-    const costJournal = await this.book(db, address, actorId, effectiveDate, false, 'CMV de venda PDV',
-      [entry('DEBIT', cost, m.costCategoryId), entry('CREDIT', cost, m.stockCategoryId)]);
+    const costJournal = await measurePos('finance.cmv', () => this.book(db, address, actorId, effectiveDate, false, 'CMV de venda PDV',
+      [entry('DEBIT', cost, m.costCategoryId), entry('CREDIT', cost, m.stockCategoryId)]));
     await db.financialPosEvent.createMany({ data: [
       { ...address, kind: 'SALE', sourceId: sale.id, saleId: sale.id, occurredAt: sale.completedAt,
         journalId, incomplete: externals.some((p) => !['PIX', 'DEBIT', 'CREDIT', 'CREDIT_INSTALLMENT'].includes(p.kind)) },

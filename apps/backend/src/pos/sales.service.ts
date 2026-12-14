@@ -3,7 +3,7 @@ import type { PosSale, Prisma } from '../generated/prisma/client';
 import { InventoryLedger } from '../inventory/ledger';
 import { Decimal, gtinKey, pageOf, requireKeys } from '../products/values';
 import type { PermissionKey } from '../organization/permissions';
-import { actor, localKey, own, posAudit, PosScope, safePosNote, scopeKey, session, type Db, type PosContext } from './context';
+import { actor, localKey, own, posAudit, PosScope, safePosNote, scopeKey, session, type Db, type LockedSale, type PosContext } from './context';
 import type { ApprovalDto, CartDto, CreateSaleDto, ModifySaleDto, PosAuthorityDto, ProductQuery, SaleQuery, TierDto } from './sales.dto';
 import type { ReasonDto } from './dto';
 import { guardBlind } from './cash-book';
@@ -173,7 +173,7 @@ export class PosSalesService {
     });
   }
 
-  async assertCommercial(db: Db, ctx: PosContext, sale: PosSale) {
+  async assertCommercial(db: Db, ctx: PosContext, sale: LockedSale) {
     const cart = sale.cart as unknown as CartDto;
     const manualPrice = cart.items.some((item) => item.manualPrice !== undefined);
     const percent = manualPrice ? new Decimal(100)
@@ -197,15 +197,19 @@ export class PosSalesService {
     }
   }
 
-  async verifyPrices(db: Db, ctx: PosContext, sale: PosSale) {
+  async verifyPrices(db: Db, ctx: PosContext, sale: LockedSale) {
     const expected = await this.price(db, ctx, sale.cart as unknown as CartDto);
-    const stored = await db.posSaleItem.findMany({ where: { ...scopeKey(ctx), saleId: sale.id }, orderBy: { line: 'asc' } });
+    const stored = await db.posSaleItem.findMany({ where: { ...scopeKey(ctx), saleId: sale.id }, orderBy: { line: 'asc' },
+      select: { id: true, productId: true, locationId: true, baseQuantity: true, tracked: true,
+        source: true, sourceId: true, unitPrice: true, factor: true } });
     if (stored.length !== expected.lines.length || expected.lines.some((line, i) =>
-      line.source !== stored[i].source || line.sourceId !== stored[i].sourceId || !line.unitPrice.eq(stored[i].unitPrice)
+      line.productId.toLowerCase() !== stored[i].productId || !line.baseQuantity.eq(stored[i].baseQuantity)
+      || line.source !== stored[i].source || line.sourceId !== stored[i].sourceId || !line.unitPrice.eq(stored[i].unitPrice)
       || !line.factor.eq(stored[i].factor) || line.tracked !== stored[i].tracked)) {
       throw new ConflictException('Preço ou cadastro mudou. Atualize a revisão da venda.');
     }
-    return stored;
+    // price() acabou de validar o catálogo da empresa nesta transação.
+    return { items: stored, activeProducts: new Set(expected.lines.map((line) => line.productId.toLowerCase())) };
   }
 
   tier(ctx: PosContext, input: TierDto, key?: string) {

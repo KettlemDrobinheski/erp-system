@@ -1,11 +1,11 @@
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable } from '@nestjs/common';
 import { createHash } from 'node:crypto';
-import type { PosCreditReservation, PosSale, Prisma } from '../generated/prisma/client';
+import type { PosCreditReservation, Prisma } from '../generated/prisma/client';
 import { CustomerPinService } from '../customers/pin.service';
 import { policyFor } from '../customers/credit.service';
 import { todayIn } from '../customers/values';
 import { Decimal } from '../products/values';
-import { actor, posAudit, PosScope, scopeKey, type Db, type PosContext } from './context';
+import { actor, posAudit, PosScope, scopeKey, type Db, type LockedSale, type PosContext } from './context';
 import { getSale, saleOperator, PosSalesService } from './sales.service';
 import type { CreditExceptionDto, CreditPinDto } from './payment.dto';
 
@@ -103,7 +103,7 @@ export class PosCreditService {
       });
   }
 
-  async consume(db: Db, ctx: PosContext, sale: PosSale) {
+  async consume(db: Db, ctx: PosContext, sale: LockedSale) {
     const reservation = await db.posCreditReservation.findUnique({ where: creditKey(ctx, sale.id) });
     if (!reservation || reservation.releasedAt || reservation.consumedAt) return null;
     if (reservation.expiresAt <= new Date() || reservation.revision !== sale.revision || reservation.customerId !== sale.customerId
@@ -121,7 +121,7 @@ export class PosCreditService {
     return reservation.amount;
   }
 
-  private async check(db: Db, ctx: PosContext, sale: PosSale, amount: Prisma.Decimal, prior: PosCreditReservation | null) {
+  private async check(db: Db, ctx: PosContext, sale: LockedSale, amount: Prisma.Decimal, prior: PosCreditReservation | null) {
     const { companyId } = sale;
     const customerId = sale.customerId!;
     const holder = await db.customer.findUnique({ where: { companyId_id: { companyId, id: customerId } } });

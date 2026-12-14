@@ -1,3 +1,4 @@
+import { measurePos } from '../pos/timings';
 import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type { FinancialLine, Prisma } from '../generated/prisma/client';
 import type { TenantContext } from '../organization/authorization';
@@ -142,11 +143,11 @@ export class FinancialJournalService {
 
   private async persist(tx: Prisma.TransactionClient, address: Address, actorId: string,
     competenceDate: Date, cashDate: Date | null, description: string, lines: Line[], reversalOfId?: string) {
-    const row = await tx.financialJournal.create({ data: {
+    const row = await measurePos('finance.journal.create', () => tx.financialJournal.create({ data: {
       ...address, actorId, competenceDate, cashDate, reversalOfId, description,
-    }, select: { id: true } });
-    await tx.financialLine.createMany({ data: lines.map((line) => ({ ...address, journalId: row.id, ...line })) });
-    await tx.financialJournal.update({ where: { companyId_branchId_id: { ...address, id: row.id } }, data: { sealed: true } });
+    }, select: { id: true } }));
+    await measurePos('finance.lines.create', () => tx.financialLine.createMany({ data: lines.map((line) => ({ ...address, journalId: row.id, ...line })) }));
+    await measurePos('finance.journal.seal', () => tx.financialJournal.update({ where: { companyId_branchId_id: { ...address, id: row.id } }, data: { sealed: true } }));
     return row;
   }
 }

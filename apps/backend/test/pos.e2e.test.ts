@@ -10,7 +10,7 @@ import { InventoryLedger } from '../src/inventory/ledger';
 import { ProvisionService } from '../src/organization/provision.service';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { Decimal } from '../src/products/values';
-import { posTimingsEnabled, takePosTimings } from '../src/pos/timings';
+import { combineTimings, posTimingsEnabled, takePosTimings } from '../src/pos/timings';
 import { openPosProcess } from './pos-process';
 
 const url = process.env.POS_TEST_DATABASE_URL;
@@ -198,6 +198,9 @@ describe.skipIf(!url)('PDV HTTP', () => {
     const provider = await call('payment-providers', 'POST', 201, { code: 'PAG', name: 'Equipamento sintético',
       merchantRef: 'LOJA-A', terminalRef: 'POS-A', methods: ['PIX', 'CREDIT_INSTALLMENT'], brands: ['TEST'] });
     const sale = await newSale();
+    // Mesmo o proprietário não pode operar uma venda da sessão de outro caixa.
+    await call(salePath(sale.id, 'prepare'), 'POST', 403, { revision: sale.revision }, owner);
+    await call(salePath(sale.id, 'prepare'), 'POST', 409, { revision: sale.revision + 1 }, seller);
     await call(salePath(sale.id, 'prepare'), 'POST', 201, { revision: sale.revision }, seller);
     const payment = await call(salePath(sale.id, 'payments'), 'POST', 201, { kind: 'PIX', value: sale.total, providerId: provider.id }, seller);
     await call(salePath(sale.id, 'finalize'), 'POST', 409, { revision: sale.revision }, seller);
@@ -207,6 +210,7 @@ describe.skipIf(!url)('PDV HTTP', () => {
     await call(confirm, 'POST', 403, { ...reason, externalReference: 'PIX-TEST-01' }, seller);
     expect(await call(confirm, 'POST', 201, { ...reason, externalReference: 'PIX-TEST-01' })).toMatchObject({ state: 'DIVERGENT' });
     await call(salePath(sale.id, 'recover'), 'POST', 201, reason);
+    await call(salePath(sale.id, 'finalize'), 'POST', 403, { revision: sale.revision }, owner);
     await call(salePath(sale.id, 'finalize'), 'POST', 201, { revision: sale.revision }, seller);
     completedPix = sale.id;
   });
@@ -1384,7 +1388,18 @@ describe.skipIf(!url)('PDV HTTP', () => {
         await post(local + '/inventory/', 'entries', { productId: item.id, quantity: '100', cost: '3',
           justification: 'Estoque para o ensaio financeiro sustentado' });
       }
+      // Only enable on a dedicated benchmark database with pg_stat_statements.
+      const sqlSnapshot = async () => {
+        if (process.env.FINANCE_SQL_STATS !== '1') return;
+        const [row] = await db.$queryRaw<{ serverMs: number; advisoryMs: number }[]>`
+          SELECT sum(total_exec_time) AS "serverMs",
+            coalesce(sum(total_exec_time) FILTER (WHERE query LIKE 'SELECT pg_advisory%'), 0) AS "advisoryMs"
+          FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+            AND toplevel AND query NOT LIKE '%pg_stat_statements%'`;
+        return row;
+      };
       for (const count of [1, 5, 10, 20]) {
+        const before = await sqlSnapshot();
         takePosTimings();
         if (posTimingsEnabled() && 'metrics' in replica) await replica.metrics();
         const start = performance.now();
@@ -1411,6 +1426,9 @@ describe.skipIf(!url)('PDV HTTP', () => {
         })), Promise.all(other)]);
         const completed = waves.flat();
         const elapsedMs = performance.now() - start;
+        const local = takePosTimings();
+        const remote = 'metrics' in replica ? await replica.metrics() as { timings: typeof local } : undefined;
+        const after = await sqlSnapshot();
         expect(completed.length).toBeGreaterThanOrEqual(count);
         const events = await db.financialPosEvent.groupBy({ by: ['kind'], where: { ...address,
           saleId: { in: completed.map((entry) => entry.id) } }, _count: true });
@@ -1424,10 +1442,20 @@ describe.skipIf(!url)('PDV HTTP', () => {
           salesPerSec: Number(salesPerSec.toFixed(2)),
           concurrentFinancialOperations: other.length }));
         if (posTimingsEnabled()) console.log('FINANCE_ACTIVE_TIMINGS ' + JSON.stringify({
-          cashiers: count, local: takePosTimings(), remote: 'metrics' in replica ? await replica.metrics() : null,
+          cashiers: count, local, remote, combined: combineTimings(local, remote?.timings ?? {}),
+          serverMs: before && after && after.serverMs - before.serverMs,
+          advisoryMs: before && after && after.advisoryMs - before.advisoryMs,
         }));
         if (financeLoadSeconds) {
           const saleIds = completed.map(({ id }) => id);
+          expect(new Set(saleIds).size).toBe(saleIds.length);
+          const [stockCheck] = await db.$queryRaw<{ sales: bigint; issues: bigint; rows: bigint }[]>`
+            SELECT count(DISTINCT a."saleId") AS sales, count(DISTINCT m.id) AS issues, count(*) AS rows
+            FROM "PosAllocation" a
+            JOIN "StockMovement" m ON (m."companyId", m."branchId", m.id) = (a."companyId", a."branchId", a."issuedId")
+            WHERE a."companyId" = ${address.companyId}::uuid AND a."branchId" = ${address.branchId}::uuid
+              AND a."saleId" = ANY(${saleIds}::uuid[]) AND m.type = 'SALE' AND m."baseQuantity" = 0.010`;
+          expect(stockCheck).toEqual({ sales: BigInt(saleIds.length), issues: BigInt(saleIds.length), rows: BigInt(saleIds.length) });
           const [revenue] = await db.$queryRaw<{ sales: bigint; debits: string; credits: string }[]>`
             SELECT count(DISTINCT e."sourceId") AS sales,
               sum(l.amount) FILTER (WHERE l.side = 'DEBIT')::text AS debits,

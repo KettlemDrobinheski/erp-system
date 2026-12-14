@@ -21,7 +21,9 @@ export class PosStockService {
     return op.tx.stockOperation.update({ where: { companyId_id: { companyId: op.ctx.companyId, id: op.id } }, data: { result: { changed } } });
   }
 
-  async reserve(db: Db, ctx: PosContext, saleId: string, items: PosSaleItem[]) {
+  async reserve(db: Db, ctx: PosContext, saleId: string,
+    items: Pick<PosSaleItem, 'id' | 'productId' | 'locationId' | 'tracked' | 'baseQuantity'>[],
+    activeProducts?: ReadonlySet<string>) {
     const scope = scopeKey(ctx);
     const tracked = items.filter((item) => item.tracked);
     if (!tracked.length) return;
@@ -29,7 +31,8 @@ export class PosStockService {
     const today = new Date(await this.ledger.day(db, scope.companyId));
     let count = 0;
     for (const item of tracked) {
-      await this.ledger.product(db, scope.companyId, item.productId);
+      // Recuperação de reserva não passa pela revalidação de preços.
+      if (!activeProducts?.has(item.productId)) await this.ledger.product(db, scope.companyId, item.productId);
       const location = await this.ledger.location(db, scope.companyId, scope.branchId, item.locationId ?? undefined);
       await this.ledger.requireObservable(op, scope.branchId, { productId: item.productId, locationId: location.id });
       const positions = await db.stockPosition.findMany({ where: { ...scope, productId: item.productId, locationId: location.id,
@@ -56,7 +59,7 @@ export class PosStockService {
       orderBy: [{ positionId: 'asc' }, { id: 'asc' }] });
   }
 
-  async consume(db: Db, ctx: PosContext, saleId: string, items: PosSaleItem[]) {
+  async consume(db: Db, ctx: PosContext, saleId: string, items: Pick<PosSaleItem, 'id' | 'tracked' | 'baseQuantity'>[]) {
     const active = await this.live(db, ctx, saleId);
     for (const item of items.filter((item) => item.tracked)) {
       const held = active.filter((row) => row.itemId === item.id).reduce((sum, row) => sum.plus(row.quantity), new Decimal(0));

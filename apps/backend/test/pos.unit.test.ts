@@ -4,9 +4,28 @@ import { PosScope, type PosContext } from '../src/pos/context';
 import { PosHttpErrors, PosOverloadedException } from '../src/pos/http-errors';
 import type { AuthorizationService } from '../src/organization/authorization';
 import type { PrismaService } from '../src/prisma/prisma.service';
+import { combineTimings, recordPosTiming, takePosTimings } from '../src/pos/timings';
 import { dueDate } from '../src/pos/credit.service';
 import { distribute } from '../src/pos/sales.service';
 import { Decimal } from '../src/products/values';
+
+it('soma as amostras dos processos sem calcular médias de médias ou duplicar janelas', () => {
+  vi.stubEnv('POS_TIMINGS', '1');
+  try {
+    recordPosTiming('db.query', 1);
+    recordPosTiming('db.query', 2);
+    const local = takePosTimings();
+    recordPosTiming('db.query', 9);
+    recordPosTiming('finance.cmv', 4);
+    expect(combineTimings(local, takePosTimings())).toEqual({
+      'db.query': { count: 3, totalMs: 12, maxMs: 9 },
+      'finance.cmv': { count: 1, totalMs: 4, maxMs: 4 },
+    });
+    expect(takePosTimings()).toEqual({});
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 
 it('distribui centavos com desempate estável e conserva o total', () => {
   const shares = distribute(new Decimal('2.00'), [new Decimal(1), new Decimal(1), new Decimal(1)]);
