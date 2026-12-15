@@ -261,6 +261,11 @@ describe.skipIf(!url)('PDV HTTP', () => {
     expect(await db.posCreditObligation.count({ where: { companyId: company } })).toBe(0);
     await call(salePath(sale.id, 'finalize'), 'POST', 201, { revision: sale.revision }, seller);
     expect((await db.posCreditObligation.findFirstOrThrow({ where: { companyId: company } })).original.toFixed(2)).toBe('6.30');
+    const first = await call<{ data: { id: string }[] }>('sales?limit=2', 'GET', 200, undefined, seller);
+    expect(first.data).toHaveLength(2);
+    const next = await call<typeof first>('sales?limit=1&cursor=' + first.data[0].id, 'GET', 200, undefined, seller);
+    expect(next.data).toEqual(first.data.slice(1));
+    await call('sales?page=2&cursor=' + first.data[0].id, 'GET', 400, undefined, seller);
     completedCredit = sale.id;
     expect(completedCash).toBeDefined();
   }, 10_000);
@@ -411,6 +416,8 @@ describe.skipIf(!url)('PDV HTTP', () => {
       await call(foreignPath, 'GET', 404, undefined, foreign);
       await call(branchPath, 'GET', 403, undefined, seller);
       await call(branchPath, 'GET', 404);
+      await call(foreignPath.replace('/sales/', '/sales?cursor='), 'GET', 400, undefined, foreign);
+      await call(branchPath.replace('/sales/', '/sales?cursor='), 'GET', 400);
       const otherScope = base + tenant.company.id + '/branches/' + tenant.headquarters.id + '/pos/';
       await db.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${company}::uuid FOR UPDATE`;

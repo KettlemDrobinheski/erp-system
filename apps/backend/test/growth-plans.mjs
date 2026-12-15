@@ -58,6 +58,11 @@ try {
     await measure('sales.'+suffix,`SELECT * FROM "PosSale" WHERE ${where} ORDER BY "createdAt" DESC,id LIMIT 100 OFFSET $3`,[c,b,suffix==='first'?0:Math.max(0,volume*10-100)]);
   }
   if (deep) {
+    const [customer] = await query('SELECT number FROM "Customer" WHERE "companyId"=$1 ORDER BY number,id LIMIT 1 OFFSET $2',[c,deep-1]);
+    await measure('customers.cursor','SELECT * FROM "Customer" WHERE "companyId"=$1 AND number>$2 ORDER BY number,id LIMIT 100',[c,customer.number]);
+    const [sale] = await query(`SELECT "createdAt",id FROM "PosSale" WHERE ${where} ORDER BY "createdAt" DESC,id LIMIT 1 OFFSET $3`,[c,b,volume*10-101]);
+    await measure('sales.cursor',`SELECT * FROM "PosSale" WHERE ${where} AND "createdAt"<=$3 AND ("createdAt"<$3 OR id>$4)
+      ORDER BY "createdAt" DESC,id LIMIT 100`,[c,b,sale.createdAt,sale.id]);
     const [cursor] = await query('SELECT name,id FROM "Product" WHERE "companyId"=$1 AND "disabledAt" IS NULL ORDER BY name,id LIMIT 1 OFFSET $2',[c,deep-1]);
     await measure('products.cursor','SELECT * FROM "Product" WHERE "companyId"=$1 AND "disabledAt" IS NULL AND (name,id)>($2,$3) ORDER BY name,id LIMIT 100',[c,cursor.name,cursor.id]);
   }
@@ -102,6 +107,16 @@ try {
           emit(name+'.build',{ms:Math.round(performance.now()-at),...size});
         }
         await measure(name+'.'+variant,read,scope);
+        if (name === 'history' && deep) {
+          const offset = volume * 10 - 100;
+          const [anchor] = await query(journals.replace('LIMIT 100','LIMIT 1 OFFSET $3'),[c,b,offset-1]);
+          await measure('history.deep.'+variant,journals+' OFFSET $3',[c,b,offset]);
+          await measure('history.cursor.'+variant, `SELECT * FROM (
+            (${journals.replace('AND sealed','AND sealed AND "competenceDate"=$3 AND id>$4')})
+            UNION ALL
+            (${journals.replace('AND sealed','AND sealed AND "competenceDate"<$3')})
+          ) t ORDER BY "competenceDate" DESC,id LIMIT 100`,[c,b,anchor.competenceDate,anchor.id]);
+        }
         await query('SAVEPOINT scratch');
         await measure(name+'.write.'+variant,write,name === 'history' ? [c,b,s,ids] : [c,b,s],1);
         if (name === 'history') await measure('seal.'+variant,

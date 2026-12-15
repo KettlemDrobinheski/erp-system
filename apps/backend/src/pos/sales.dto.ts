@@ -55,3 +55,7 @@ export class SaleQuery extends PageQuery {
   @ApiPropertyOptional({ format: 'date' }) @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) from?: string;
   @ApiPropertyOptional({ format: 'date' }) @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) to?: string;
 }
+
+export class SaleListQuery extends SaleQuery {
+  @uuid(false) cursor?: string;
+}

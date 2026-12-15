@@ -1,5 +1,5 @@
 import { Controller, Get, Headers, Inject, Post, Put, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiBody, ApiHeader, ApiParam, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiQuery, ApiBody, ApiHeader, ApiParam, ApiTags } from '@nestjs/swagger';
 import { AccessGuard } from '../auth/access.guard';
 import { RequirePermission, TenantGuard } from '../organization/authorization';
 import { ValidatedBody } from '../organization/dto';
@@ -7,7 +7,7 @@ import { ValidatedQuery } from '../products/dto';
 import { ResourceId } from '../products/route-id';
 import { CurrentPos, type PosContext } from './context';
 import { ReasonDto } from './dto';
-import { ApprovalDto, CreateSaleDto, ModifySaleDto, PosAuthorityDto, ProductQuery, SaleQuery, TierDto } from './sales.dto';
+import { ApprovalDto, CreateSaleDto, ModifySaleDto, PosAuthorityDto, ProductQuery, SaleListQuery, TierDto } from './sales.dto';
 import { PosSalesService } from './sales.service';
 @ApiTags('PDV - Vendas')
 @ApiBearerAuth()
@@ -26,7 +26,8 @@ export class PosSalesController {
 
   @Get('sales')
   @RequirePermission('pos.sales.read_own')
-  sales(@CurrentPos() ctx: PosContext, @ValidatedQuery(SaleQuery) input: SaleQuery) {
+  @ApiQuery({ name: 'cursor', required: false, format: 'uuid', description: 'ID do último item. Use createdAt desc, mesmos filtros e page ausente ou 1.' })
+  sales(@CurrentPos() ctx: PosContext, @ValidatedQuery(SaleListQuery) input: SaleListQuery) {
     return this.service.list(ctx, input);
   }
 

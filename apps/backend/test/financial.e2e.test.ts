@@ -179,6 +179,21 @@ describe.skipIf(!url)('Fundação financeira HTTP e PostgreSQL', () => {
     expect(rows.find(({ reversalOfId }) => reversalOfId === original.id)?.lines.map(({ side }) => side)).toEqual(['CREDIT', 'CREDIT', 'DEBIT']);
   });
 
+  it('continua o livro por data e UUID sem repetir registros', async () => {
+    const path = route(own, 'journal');
+    for (let i = 0; i < 3; i++) await succeeds(request(owner, path, entry()));
+    const rows = await (await request(owner, path)).json();
+    expect(rows.length).toBeGreaterThan(2);
+    const next = await request(owner, path + '?cursor=' + rows[0].id);
+    expect(next.status).toBe(200);
+    expect(await next.json()).toEqual(rows.slice(1));
+    const suffix = 'journal?cursor=' + rows[0].id;
+    expect((await request(owner, route(otherBranch, suffix))).status).toBe(400);
+    expect((await request(foreignOwner, route(otherCompany, suffix))).status).toBe(400);
+    expect((await request(owner, path + '?page=2&cursor=' + rows[0].id)).status).toBe(400);
+    expect((await request(owner, path + '?cursor=' + randomUUID())).status).toBe(400);
+  });
+
   it('bloqueia mutações diretas e diário desbalanceado no PostgreSQL', async () => {
     const original = await succeeds(request(owner, route(own, 'journal'), entry()));
     const where = { companyId_branchId_id: { ...own, id: original.id } };

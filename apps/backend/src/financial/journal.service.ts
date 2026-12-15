@@ -1,7 +1,8 @@
+import { cursorAnchor } from '../cursor';
 import { measurePos } from '../pos/timings';
 import { randomUUID } from 'node:crypto';
 import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
-import type { FinancialLine, Prisma } from '../generated/prisma/client';
+import type { FinancialJournal, FinancialLine, Prisma } from '../generated/prisma/client';
 import type { TenantContext } from '../organization/authorization';
 import type { JournalDatesDto, JournalDto } from './dto';
 import { FinancialScope } from './financial-scope';
@@ -17,8 +18,26 @@ const journalDetails = { lines: { orderBy: { number: 'asc' } } } as const;
 export class FinancialJournalService {
   constructor(@Inject(FinancialScope) private readonly scope: FinancialScope) {}
 
-  async list({ companyId }: TenantContext, branchId: string, page: number) {
+  async list({ companyId }: TenantContext, branchId: string, page: number, cursor?: string) {
     await this.scope.branch(this.scope.db, companyId, branchId);
+    if (cursor) {
+      const where = { companyId, branchId, sealed: true };
+      const { competenceDate } = cursorAnchor(page, await this.scope.db.financialJournal.findFirst({
+        where: { ...where, id: cursor }, select: { competenceDate: true },
+      }));
+      // Separate ranges let PostgreSQL seek directly into both parts of the mixed-order index.
+      return this.scope.db.$queryRaw<FinancialJournal[]>`
+        (SELECT * FROM "FinancialJournal"
+         WHERE "companyId"=${companyId}::uuid AND "branchId"=${branchId}::uuid AND sealed
+           AND "competenceDate"=${competenceDate}::date AND id>${cursor}::uuid
+         ORDER BY "competenceDate" DESC, id LIMIT 100)
+        UNION ALL
+        (SELECT * FROM "FinancialJournal"
+         WHERE "companyId"=${companyId}::uuid AND "branchId"=${branchId}::uuid AND sealed
+           AND "competenceDate"<${competenceDate}::date
+         ORDER BY "competenceDate" DESC, id LIMIT 100)
+        ORDER BY "competenceDate" DESC, id LIMIT 100`;
+    }
     return this.scope.db.financialJournal.findMany({
       where: { companyId, branchId, sealed: true }, orderBy: [{ competenceDate: 'desc' }, { id: 'asc' }],
       take: 100, skip: (page - 1) * 100,

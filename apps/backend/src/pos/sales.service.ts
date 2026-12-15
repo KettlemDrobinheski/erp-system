@@ -1,3 +1,4 @@
+import { cursorAnchor } from '../cursor';
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type { PosSale, Prisma } from '../generated/prisma/client';
 import { InventoryLedger } from '../inventory/ledger';
@@ -5,7 +6,7 @@ import { convert, positive } from '../inventory/math';
 import { Decimal, gtinKey, pageOf, requireKeys } from '../products/values';
 import type { PermissionKey } from '../organization/permissions';
 import { actor, auditedResult, localKey, own, posAudit, PosScope, safePosNote, scopeKey, session, type Db, type LockedSale, type PosContext } from './context';
-import type { ApprovalDto, CartDto, CreateSaleDto, ModifySaleDto, PosAuthorityDto, ProductQuery, SaleQuery, TierDto } from './sales.dto';
+import type { ApprovalDto, CartDto, CreateSaleDto, ModifySaleDto, PosAuthorityDto, ProductQuery, SaleListQuery, TierDto } from './sales.dto';
 import type { ReasonDto } from './dto';
 import { guardBlind } from './cash-book';
 import { measurePos } from './timings';
@@ -75,7 +76,7 @@ export class PosSalesService {
     return { page, limit, data };
   }
 
-  async list(ctx: PosContext, query: SaleQuery) {
+  async list(ctx: PosContext, query: SaleListQuery) {
     const db = this.scope.db;
     await this.scope.activeBranch(db, ctx);
     const { page, limit, skip } = pageOf(query);
@@ -91,9 +92,17 @@ export class PosSalesService {
     const to = parse(query.to);
     if (from && to && from > to) throw new BadRequestException('Período inválido.');
     if (to) to.setUTCDate(to.getUTCDate() + 1);
-    const data = await db.posSale.findMany({ where: { ...scopeKey(ctx), sessionId: query.sessionId,
+    const where: Prisma.PosSaleWhereInput = { ...scopeKey(ctx), sessionId: query.sessionId,
       session: { terminalId: query.terminalId, NOT: { state: 'CLOSING', closing: { blind: true, operatorId: actor(ctx) } } },
-      operatorId: other ? query.operatorId : actor(ctx), createdAt: { gte: from, lt: to } },
+      operatorId: other ? query.operatorId : actor(ctx), createdAt: { gte: from, lt: to } };
+    if (query.cursor !== undefined) {
+      const anchor = cursorAnchor(page, await db.posSale.findFirst({
+        where: { ...where, id: query.cursor }, select: { createdAt: true },
+      }));
+      where.AND = { createdAt: { lte: anchor.createdAt },
+        OR: [{ createdAt: { lt: anchor.createdAt } }, { id: { gt: query.cursor } }] };
+    }
+    const data = await db.posSale.findMany({ where,
       orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], skip, take: limit });
     return { page, limit, data: data.map(saleView) };
   }

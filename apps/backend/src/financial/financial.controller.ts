@@ -2,7 +2,7 @@ import {
   Body, Controller, DefaultValuePipe, Get, Headers, Inject, Param, ParseIntPipe, ParseUUIDPipe,
   Post, Query, UseGuards, ValidationPipe,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiQuery, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AccessGuard } from '../auth/access.guard';
 import { CurrentTenant, RequirePermission, TenantGuard, type TenantContext } from '../organization/authorization';
 import { AccountDto, CatalogDto, CategoryDto, CutoverDto, JournalDatesDto, JournalDto } from './dto';
@@ -87,10 +87,12 @@ export class FinancialBranchController {
   }
 
   @Get('journal')
+  @ApiQuery({ name: 'cursor', required: false, format: 'uuid', description: 'ID do último lançamento. Omita page ou use 1.' })
   @RequirePermission('finance.journal.read')
   list(@CurrentTenant() tenant: TenantContext, @Param('branchId', uuid) branch: string,
-    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number) {
-    return this.journal.list(tenant, branch.toLowerCase(), pageNumber(page));
+    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
+    @Query('cursor', new ParseUUIDPipe({ version: '4', optional: true })) cursor?: string) {
+    return this.journal.list(tenant, branch.toLowerCase(), cursor ? page : pageNumber(page), cursor);
   }
 
   @Get('journal/:id')
