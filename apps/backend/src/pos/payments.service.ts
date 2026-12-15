@@ -263,18 +263,33 @@ export class PosPaymentsService {
       this.ready(sale);
       if (sale.revision !== input.revision) throw new ConflictException('Revisão da venda incompatível.');
       const scope = scopeKey(current);
-      const payments = await db.posPayment.findMany({
-        where: { ...scope, saleId: id, state: { notIn: ['REJECTED', 'REFUNDED'] } },
-        select: { id: true, state: true, kind: true, amount: true, schedule: true },
-      });
-      // The sale row protects these reads. Recheck time-sensitive decisions after waiting.
-      const items = await db.posSaleItem.findMany({ where: { ...scope, saleId: id },
-        select: { id: true, productId: true, tracked: true, baseQuantity: true } });
+      // New snapshot after FOR UPDATE. Keep numeric fields as PostgreSQL numeric
+      // instead of JSON numbers. Credit writes also require the company lock.
+      type Detail = ({ source: 'payment' } & Pick<PosPayment, 'id' | 'state' | 'kind' | 'amount' | 'schedule'>)
+        | ({ source: 'item' } & Pick<PosSaleItem, 'id' | 'productId' | 'tracked' | 'baseQuantity'>)
+        | { source: 'credit' };
+      const details = await db.$queryRaw<Detail[]>`
+        WITH target AS (
+          SELECT ${scope.companyId}::uuid AS company, ${scope.branchId}::uuid AS branch, ${id}::uuid AS sale
+        )
+        SELECT 'payment' AS source, p.id, p.state::text, p.kind::text, p.amount, p.schedule,
+          NULL::uuid AS "productId", NULL::boolean AS tracked, NULL::numeric AS "baseQuantity"
+        FROM "PosPayment" p JOIN target t ON (p."companyId", p."branchId", p."saleId") = (t.company, t.branch, t.sale)
+        WHERE p.state NOT IN ('REJECTED', 'REFUNDED')
+        UNION ALL
+        SELECT 'item', i.id, NULL, NULL, NULL, NULL, i."productId", i.tracked, i."baseQuantity"
+        FROM "PosSaleItem" i JOIN target t ON (i."companyId", i."branchId", i."saleId") = (t.company, t.branch, t.sale)
+        UNION ALL
+        SELECT 'credit', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+        FROM "PosCreditReservation" r JOIN target t ON (r."companyId", r."branchId", r."saleId") = (t.company, t.branch, t.sale)
+        WHERE r."releasedAt" IS NULL AND r."consumedAt" IS NULL`;
+      const payments = details.filter(row => row.source === 'payment');
+      const items = details.filter(row => row.source === 'item');
       await current.lockProducts?.();
       this.ready(sale);
       await this.sales.assertCommercial(db, current, sale);
       if (payments.some((p) => !validPayments.some((state) => state === p.state))) throw new ConflictException('Existem pagamentos pendentes.');
-      const credit = await this.credit.consume(db, current, sale);
+      const credit = details.some(row => row.source === 'credit') ? await this.credit.consume(db, current, sale) : null;
       if (!payments.reduce((sum, row) => sum.plus(row.amount), credit ?? zero).eq(sale.total)) {
         throw new ConflictException('Pagamentos não totalizam a venda.');
       }

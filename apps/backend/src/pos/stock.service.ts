@@ -30,30 +30,58 @@ export class PosStockService {
     if (!tracked.length) return;
     const op = await this.operation(db, ctx, saleId, 'pos.reserve');
     const today = new Date(ctx.tenant.timeZone ? localDay(ctx.tenant.timeZone) : await this.ledger.day(db, scope.companyId));
-    let count = 0;
+    // Company lock stabilizes locations and blind-count rules, but each line
+    // must still see the balances left by earlier lines of the same cart.
+    const requested = tracked.flatMap(item => item.locationId ? [item.locationId] : []);
+    const locations = await db.$queryRaw<{ id: string; isDefault: boolean; blind: boolean }[]>`
+      SELECT l.id, l."isDefault", EXISTS (
+        SELECT 1 FROM "StockCount" c
+        WHERE c."companyId" = ${scope.companyId}::uuid AND c."branchId" = ${scope.branchId}::uuid
+          AND c.state = 'COUNTING' AND c."strictBlind" AND ${actor(ctx)}::uuid = ANY(c."counterIds")
+      ) AS blind
+      FROM "StockLocation" l
+      WHERE l."companyId" = ${scope.companyId}::uuid AND l."branchId" = ${scope.branchId}::uuid
+        AND l."disabledAt" IS NULL AND (l."isDefault" OR l.id = ANY(${requested}::uuid[]))`;
+    const holds: { id: string; item: string; position_id: string; quantity: Prisma.Decimal }[] = [];
     for (const item of tracked) {
       // Recuperação de reserva não passa pela revalidação de preços.
       if (!activeProducts?.has(item.productId)) await this.ledger.product(db, scope.companyId, item.productId);
-      const location = await this.ledger.location(db, scope.companyId, scope.branchId, item.locationId ?? undefined);
-      await this.ledger.requireObservable(op, scope.branchId, { productId: item.productId, locationId: location.id });
+      const known = locations.find(l => item.locationId ? l.id === item.locationId : l.isDefault);
+      const location = known ?? await this.ledger.location(db, scope.companyId, scope.branchId, item.locationId ?? undefined);
+      if (!known || known.blind) await this.ledger.requireObservable(op, scope.branchId, { productId: item.productId, locationId: location.id });
       const positions = await db.stockPosition.findMany({ where: { ...scope, productId: item.productId, locationId: location.id,
         free: { gt: 0 }, OR: [{ lotId: null }, { lot: { expiresOn: null } }, { lot: { expiresOn: { gte: today } } }] },
         orderBy: [{ lot: { expiresOn: { sort: 'asc', nulls: 'last' } } }, { lot: { createdAt: 'asc' } }, { id: 'asc' }], take: 49 });
       let remaining = new Decimal(item.baseQuantity);
       for (const position of positions) {
-        if (++count > 48) throw new ConflictException('Divida a operação por quantidade de lotes.');
+        if (holds.length >= 48) throw new ConflictException('Divida a operação por quantidade de lotes.');
         const quantity = Decimal.min(remaining, position.free);
-        const hold = await db.stockHold.create({ data: { ...scope, positionId: position.id, kind: 'RESERVED', original: quantity, remaining: quantity },
-          select: { id: true } });
         await this.ledger.post(op, position, { type: 'HOLD', baseQuantity: quantity, delta: { free: quantity.negated(), reserved: quantity } });
-        await db.posAllocation.create({ data: { ...scope, saleId, itemId: item.id, positionId: position.id, holdId: hold.id, quantity },
-          select: { id: true } });
+        holds.push({ id: randomUUID(), item: item.id, position_id: position.id, quantity });
         remaining = remaining.minus(quantity);
         if (remaining.isZero()) break;
       }
       if (!remaining.isZero()) throw new ConflictException('Estoque disponível insuficiente na localização.');
     }
-    await this.done(op, count);
+    // Movements already updated balances via StockMovement_post. Bind every
+    // hold to its allocation and finalize only if the whole batch was inserted.
+    const saved = await db.$executeRaw`
+      WITH pending AS MATERIALIZED (
+        SELECT * FROM jsonb_to_recordset(${JSON.stringify(holds)}::jsonb)
+          AS h(id uuid, item uuid, position_id uuid, quantity numeric)
+      ), held AS (
+        INSERT INTO "StockHold" ("companyId", "branchId", id, "positionId", kind, original, remaining)
+        SELECT ${scope.companyId}::uuid, ${scope.branchId}::uuid, id, position_id, 'RESERVED', quantity, quantity
+        FROM pending RETURNING *
+      ), allocated AS (
+        INSERT INTO "PosAllocation" ("companyId", "branchId", id, "saleId", "itemId", "positionId", "holdId", quantity)
+        SELECT h."companyId", h."branchId", gen_random_uuid(), ${saleId}::uuid, p.item, h."positionId", h.id, h.original
+        FROM held h JOIN pending p USING (id) RETURNING id
+      )
+      UPDATE "StockOperation" SET result = jsonb_build_object('changed', ${holds.length}::int)
+      WHERE "companyId" = ${scope.companyId}::uuid AND id = ${op.id}::uuid
+        AND (SELECT count(*) FROM allocated) = ${holds.length}`;
+    if (saved !== 1) throw new ConflictException('Reserva de estoque incompleta.');
   }
 
   private live(db: Db, ctx: PosContext, saleId: string) {
@@ -62,7 +90,22 @@ export class PosStockService {
   }
 
   async consume(db: Db, ctx: PosContext, saleId: string, items: Pick<PosSaleItem, 'id' | 'productId' | 'tracked' | 'baseQuantity'>[]) {
-    const active = await this.live(db, ctx, saleId);
+    const scope = scopeKey(ctx);
+    const active = await db.$queryRaw<(StockPosition & {
+      allocationId: string; itemId: string; quantity: Prisma.Decimal;
+      kind: string; remaining: Prisma.Decimal; holdPosition: string; active: boolean; expiresOn: Date | null;
+    })[]>`
+      SELECT p.*, a.id AS "allocationId", a."itemId", a.quantity,
+        h.kind::text, h.remaining, h."positionId" AS "holdPosition", lot."expiresOn",
+        (product."trackStock" AND product."disabledAt" IS NULL) AS active
+      FROM "PosAllocation" a
+      JOIN "StockPosition" p ON (p."companyId", p."branchId", p.id) = (a."companyId", a."branchId", a."positionId")
+      JOIN "StockHold" h ON (h."companyId", h."branchId", h.id) = (a."companyId", a."branchId", a."holdId")
+      JOIN "Product" product ON (product."companyId", product.id) = (p."companyId", p."productId")
+      LEFT JOIN "StockLot" lot ON (lot."companyId", lot."productId", lot.id) = (p."companyId", p."productId", p."lotId")
+      WHERE a."companyId" = ${scope.companyId}::uuid AND a."branchId" = ${scope.branchId}::uuid
+        AND a."saleId" = ${saleId}::uuid AND a."releasedAt" IS NULL AND a."issuedId" IS NULL
+      ORDER BY a."positionId", a.id`;
     for (const item of items.filter((item) => item.tracked)) {
       const held = active.filter((row) => row.itemId === item.id).reduce((sum, row) => sum.plus(row.quantity), new Decimal(0));
       if (!held.eq(item.baseQuantity)) throw new ConflictException('Reserva inconsistente. Recupere o pagamento.');
@@ -71,18 +114,43 @@ export class PosStockService {
     const op = await this.operation(db, ctx, saleId, 'pos.issue');
     const today = ctx.tenant.timeZone ? localDay(ctx.tenant.timeZone) : await this.ledger.day(db, ctx.tenant.companyId);
     const issuedCosts: (Prisma.Decimal | null)[] = [];
+    const issued: { allocation: string; movement: string }[] = [];
+    let lastPosition: string | undefined;
     for (const allocation of active) {
-      const pos = await this.issuePosition(op, allocation);
+      if (allocation.kind !== 'RESERVED' || !allocation.remaining.eq(allocation.quantity) || allocation.holdPosition !== allocation.id) {
+        throw new ConflictException('Retenção de venda inconsistente.');
+      }
+      if (!allocation.active) throw new NotFoundException('Produto indisponível no estoque.');
+      // Ordered by position. Only repeated positions changed since the batch read.
+      const pos = lastPosition === allocation.id
+        ? await this.ledger.byPositionId(db, scope.companyId, scope.branchId, allocation.id) : allocation;
+      lastPosition = pos.id;
       if (!items.some((item) => item.id === allocation.itemId && item.productId === pos.productId && item.tracked)) {
         throw new ConflictException('Produto da reserva inconsistente.');
       }
-      if (await this.expired(op, pos, today)) throw new ConflictException('Lote indisponível. Recupere o pagamento.');
+      if (isExpired(allocation.expiresOn, today)) throw new ConflictException('Lote indisponível. Recupere o pagamento.');
       const movement = await this.ledger.post(op, pos, { type: 'SALE', baseQuantity: allocation.quantity,
         delta: { reserved: allocation.quantity.negated() }, reason: 'POS' });
-      await this.finishAllocation(op, allocation, { issuedId: movement.id });
+      issued.push({ allocation: allocation.allocationId, movement: movement.id });
       issuedCosts.push(movement.totalValue);
     }
-    await this.done(op, active.length);
+    const saved = await db.$executeRaw`
+      WITH finalized AS (
+        UPDATE "PosAllocation" a SET "issuedId" = i.movement
+        FROM jsonb_to_recordset(${JSON.stringify(issued)}::jsonb) AS i(allocation uuid, movement uuid)
+        WHERE a."companyId" = ${scope.companyId}::uuid AND a."branchId" = ${scope.branchId}::uuid
+          AND a."saleId" = ${saleId}::uuid AND a.id = i.allocation AND a."issuedId" IS NULL AND a."releasedAt" IS NULL
+        RETURNING a."companyId", a."branchId", a."holdId", a."positionId", a.quantity
+      ), consumed AS (
+        UPDATE "StockHold" h SET remaining = 0 FROM finalized f
+        WHERE (h."companyId", h."branchId", h.id, h."positionId") = (f."companyId", f."branchId", f."holdId", f."positionId")
+          AND h.kind = 'RESERVED' AND h.remaining = f.quantity
+        RETURNING h.id
+      )
+      UPDATE "StockOperation" SET result = jsonb_build_object('changed', ${issued.length}::int)
+      WHERE "companyId" = ${scope.companyId}::uuid AND id = ${op.id}::uuid
+        AND (SELECT count(*) FROM consumed) = ${issued.length}`;
+    if (saved !== 1) throw new ConflictException('Baixa de estoque incompleta.');
     return issuedCosts;
   }
 
@@ -101,25 +169,6 @@ export class PosStockService {
       await this.finishAllocation(op, allocation, { releasedAt: new Date() });
     }
     await this.done(op, active.length);
-  }
-
-  // Releia a posição a cada baixa. Duas linhas podem consumir o mesmo saldo em sequência.
-  private async issuePosition(op: Operation, allocation: PosAllocation) {
-    const [row] = await op.tx.$queryRaw<(StockPosition & {
-      kind: string; remaining: Prisma.Decimal; holdPosition: string; active: boolean;
-    })[]>`
-      SELECT p.*, h.kind::text, h.remaining, h."positionId" AS "holdPosition",
-        (product."trackStock" AND product."disabledAt" IS NULL) AS active
-      FROM "StockPosition" p
-      JOIN "StockHold" h ON (h."companyId", h."branchId", h.id) = (p."companyId", p."branchId", ${allocation.holdId}::uuid)
-      JOIN "Product" product ON (product."companyId", product.id) = (p."companyId", p."productId")
-      WHERE p."companyId" = ${op.ctx.companyId}::uuid AND p."branchId" = ${allocation.branchId}::uuid
-        AND p.id = ${allocation.positionId}::uuid`;
-    if (!row || row.kind !== 'RESERVED' || !row.remaining.eq(allocation.quantity) || row.holdPosition !== row.id) {
-      throw new ConflictException('Retenção de venda inconsistente.');
-    }
-    if (!row.active) throw new NotFoundException('Produto indisponível no estoque.');
-    return row;
   }
 
   private async position(op: Operation, allocation: PosAllocation) {

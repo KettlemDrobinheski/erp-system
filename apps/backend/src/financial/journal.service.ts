@@ -97,31 +97,27 @@ export class FinancialJournalService {
 
   async postSale(tx: Prisma.TransactionClient, address: Address, actorId: string, date: string, cash: boolean,
     revenue: Omit<Line, 'number'>[], cost: Omit<Line, 'number'>[]) {
-    const competenceDate = financialDate(date);
+    financialDate(date);
     const entries = [revenue, cost].map((lines, index) => {
       const active = lines.filter((line) => line.amount.gt(0));
       if (!active.length) return null;
       assertBalanced(active);
       const id = randomUUID();
       return {
-        header: { ...address, actorId, id, competenceDate, cashDate: index === 0 && cash ? competenceDate : null,
-          description: index === 0 ? 'Receita de venda PDV' : 'CMV de venda PDV' },
-        lines: active.map((line, i) => ({ ...address, journalId: id, number: i + 1, ...line })),
+        id, cash: index === 0 && cash,
+        description: index === 0 ? 'Receita de venda PDV' : 'CMV de venda PDV',
+        lines: active.map((line, i) => ({ number: i + 1, ...line })),
       };
     });
     const journals = entries.filter((entry) => entry !== null);
     if (journals.length) {
-      // Os gatilhos exigem cabeçalhos abertos antes das partidas e selagem posterior.
-      const headers = journals.map((journal) => journal.header);
-      const lines = journals.flatMap((journal) => journal.lines);
-      await measurePos('finance.journal.create', () => tx.financialJournal.createMany({ data: headers }));
-      await measurePos('finance.lines.create', () => tx.financialLine.createMany({ data: lines }));
-      const sealed = await measurePos('finance.journal.seal', () => tx.financialJournal.updateMany({
-        where: { ...address, id: { in: headers.map(({ id }) => id) }, sealed: false }, data: { sealed: true },
-      }));
-      if (sealed.count !== headers.length) throw new ConflictException('Selagem financeira incompleta.');
+      // Decimal serializes to a string. PostgreSQL reads it as numeric without a JS float conversion.
+      const [result] = await measurePos('finance.journal.batch', () => tx.$queryRaw<{ sealed: number }[]>`
+        SELECT "post_sale_journals"(${address.companyId}::uuid, ${address.branchId}::uuid, ${actorId}::uuid,
+          ${date}::date, ${JSON.stringify(journals)}::jsonb) AS sealed`);
+      if (result.sealed !== journals.length) throw new ConflictException('Selagem financeira incompleta.');
     }
-    return { journalId: entries[0]?.header.id ?? null, costJournal: entries[1]?.header.id ?? null };
+    return { journalId: entries[0]?.id ?? null, costJournal: entries[1]?.id ?? null };
   }
 
   async reverseWithin(tx: Prisma.TransactionClient, address: Address, actorId: string, id: string, input: JournalDatesDto) {

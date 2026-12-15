@@ -86,6 +86,21 @@ export class PosScope implements BeforeApplicationShutdown {
       async (db, current) => execute(db, current, await this.lockOperatorSale(db, current, saleId)), { resource: 'payment', saleId });
   }
 
+  private async sequenceAdmission(db: Db, ctx: PosContext, key: string) {
+    const company = ctx.tenant.companyId;
+    const lock = 'erp.pos.sequence:' + company + ':' + ctx.branchId;
+    // Read the command after its lock. Acquire the sequence only on a miss.
+    // The next statement reads max(number) with a fresh snapshot after waiting.
+    const [previous] = await measurePos('pos.sequence.admission', () => db.$queryRaw<{
+      actorId: string | null; fingerprint: string | null; result: Prisma.JsonValue;
+    }[]>`
+      SELECT c."actorId", c.fingerprint, c.result,
+        CASE WHEN c.key IS NULL THEN pg_advisory_xact_lock(hashtextextended(${lock}, 0))::text END AS held
+      FROM (SELECT ${company}::uuid AS company) t
+      LEFT JOIN "PosCommand" c ON c."companyId" = t.company AND c.key = ${key}`);
+    return previous.actorId ? previous : null;
+  }
+
   private runWrite<T extends Prisma.InputJsonObject>(ctx: PosContext, permission: PermissionKey, key: string | undefined, action: string,
     payload: object, execute: (db: Db, current: PosContext) => Promise<T>, shared?: SharedWrite): Promise<T> {
     if (!key || !/^[A-Za-z0-9_.-]{8,80}$/.test(key)) throw new BadRequestException('Informe Idempotency-Key válida.');
@@ -109,8 +124,10 @@ export class PosScope implements BeforeApplicationShutdown {
       const where = { companyId_key: { companyId: tenant.companyId, key } };
       const admission = shared?.resource === 'stock' ? await measurePos('pos.stock.admission', () =>
         admitStock(db, current, shared.saleId, key, exclusive)) : undefined;
-      const record = admission ? admission.record : await measurePos('pos.idempotency.lookup', () =>
-        db.posCommand.findUnique({ where, select: { actorId: true, fingerprint: true, result: true } }));
+      const record = admission ? admission.record : shared?.resource === 'sequence'
+        ? await this.sequenceAdmission(db, current, key)
+        : await measurePos('pos.idempotency.lookup', () =>
+          db.posCommand.findUnique({ where, select: { actorId: true, fingerprint: true, result: true } }));
       if (record) {
         if (record.actorId !== tenant.actor.user.id || record.fingerprint !== fingerprint) {
           throw new ConflictException('Chave de idempotência já usada.');
@@ -129,10 +146,6 @@ export class PosScope implements BeforeApplicationShutdown {
             current.lockProducts = undefined;
           };
         } else if (posTimingsEnabled()) acquiredAt = performance.now();
-      } else if (shared?.resource === 'sequence') {
-        const lockKey = 'erp.pos.sequence:' + tenant.companyId + ':' + current.branchId;
-        await measurePos('pos.sequence.lock', () =>
-          db.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))::text`);
       }
       const result = await measurePos('pos.' + action, () => execute(db, current));
       if (current.lockProducts) throw new Error('Comando de estoque sem bloqueio dos produtos.');

@@ -1452,6 +1452,22 @@ describe.skipIf(!url)('PDV HTTP', () => {
         const before = await sqlSnapshot();
         takePosTimings();
         if (posTimingsEnabled() && 'metrics' in replica) await replica.metrics();
+        // One diagnostic cashier only. Never log SQL, arguments, IDs or token values.
+        const trace: { op: string; target: string; ms: number }[] = [];
+        let recording = count === 1 && posTimingsEnabled() && process.env.POS_QUERY_PROFILE === '1';
+        if (recording) {
+          // PrismaService exposes a client without its conditional log type.
+          const client = db as unknown as {
+            $on(name: 'query', handler: (event: { query: string; duration: number }) => void): void;
+          };
+          client.$on('query', ({ query, duration }) => {
+            if (!recording || trace.length >= 120) return;
+            const op = query.trimStart().split(/\s+/, 1)[0];
+            const target = /(?:FROM|INSERT INTO|UPDATE)\s+(?:"public"\.)?"([A-Za-z]+)"/i.exec(query)?.[1]
+              ?? (query.includes('post_sale_journals') ? 'journals' : 'other');
+            trace.push({ op, target, ms: Number(duration.toFixed(3)) });
+          });
+        }
         if (count === 1 && posTimingsEnabled() && process.env.POS_HTTP_PROBE === '1') probe = observeHttp();
         const start = performance.now();
         const other = count === 20 ? [
@@ -1477,6 +1493,10 @@ describe.skipIf(!url)('PDV HTTP', () => {
         })), Promise.all(other)]);
         const completed = waves.flat();
         const elapsedMs = performance.now() - start;
+        if (recording) {
+          recording = false;
+          console.log('POS_QUERY_PROFILE ' + JSON.stringify(trace));
+        }
         probe?.close();
         probe = undefined;
         const local = takePosTimings();
@@ -1544,6 +1564,39 @@ describe.skipIf(!url)('PDV HTTP', () => {
       probe?.close();
       probe = undefined;
       await replica.close();
+    }
+    if (!financeLoadSeconds && !process.env.POS_GROWTH_VOLUME) {
+      // Two lines consume the same position. Force a rollback after the journals
+      // were sealed, then repeat the exact command twice.
+      const duplicate = await post<{ id: string; revision: number }>(pos, 'sales', {
+        sessionId: session.id, items: ['0.010', '0.020'].map(quantity => ({ productId: item.id, quantity })),
+      });
+      const revision = { revision: duplicate.revision };
+      await post(pos, salePath(duplicate.id, 'prepare'), revision);
+      await post(pos, salePath(duplicate.id, 'payments'), { kind: 'CASH', value: '0.60', tendered: '0.60' });
+      const where = { ...address, saleId: duplicate.id };
+      const before = await db.financialJournal.count({ where: address });
+      const key = randomUUID();
+      const finish = (status: number) => post(pos, salePath(duplicate.id, 'finalize'), revision, ownerOfFinance, status, key);
+      const projector = app.get(FinancialPosProjector);
+      const project = projector.sale.bind(projector);
+      const failure = vi.spyOn(projector, 'sale').mockImplementationOnce(async (...args) => {
+        await project(...args);
+        throw new Error('Rollback after projection');
+      });
+      try { await finish(500); } finally { failure.mockRestore(); }
+      expect(await db.financialJournal.count({ where: address })).toBe(before);
+      expect(await db.financialPosEvent.count({ where })).toBe(0);
+      expect(await db.posAllocation.count({ where: { ...where, issuedId: null, releasedAt: null } })).toBe(2);
+      const completed = await finish(201);
+      expect(await finish(201)).toEqual(completed);
+      const allocations = await db.posAllocation.findMany({ where, include: { hold: true, issued: true } });
+      expect(allocations).toHaveLength(2);
+      expect(new Set(allocations.map(a => a.positionId)).size).toBe(1);
+      expect(new Set(allocations.map(a => a.issuedId)).size).toBe(2);
+      expect(allocations.every(a => a.hold.remaining.isZero() && a.issued?.baseQuantity.eq(a.quantity))).toBe(true);
+      expect(await db.financialJournal.count({ where: { ...address, sealed: true } })).toBe(before + 2);
+      expect(await db.financialPosEvent.count({ where })).toBe(2);
     }
     const cutBranch = await post(root, '/branches', { code: 'CORTE', name: 'Filial de carga', address: 'Endereço sintético' });
     const branchRoot = root + '/branches/' + cutBranch.id;

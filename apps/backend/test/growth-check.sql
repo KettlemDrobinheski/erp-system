@@ -1,7 +1,7 @@
 \set ON_ERROR_STOP on
 BEGIN READ ONLY;
 DO $$ BEGIN
- IF current_database() !~ '^growth(0|1000|10000|50000)_test$'
+ IF current_database() !~ '^growth(0|1000|10000|50000|098[ab][123])_test$'
     OR current_setting('erp.lab',true) IS DISTINCT FROM '096' THEN
    RAISE EXCEPTION 'Dedicated disposable 096 database required';
  END IF;
@@ -42,4 +42,24 @@ SELECT 'valuation',count(*),count(*) FILTER(WHERE (v.quantity,v.average,v.value)
  LEFT JOIN "StockValuation" v ON (v."companyId",v."branchId",v."productId")=(x."companyId",x."branchId",x."productId")
  WHERE p."internalCode" ~ '^G[0-9]+$';
 SELECT 'deadlocks',deadlocks FROM pg_stat_database WHERE datname=current_database();
+-- In the 09.8 fixture there are no transfers in transit.
+SELECT current_database() ~ '^growth098[ab][123]_test$' AS pos_batch \gset
+\if :pos_batch
+WITH quantities AS (
+ SELECT "companyId","branchId","productId",sum(free+reserved+blocked+checking) qty
+ FROM "StockPosition" GROUP BY 1,2,3
+)
+SELECT 'valuation_quantity',count(*),count(*) FILTER(WHERE v.quantity IS DISTINCT FROM q.qty)
+FROM quantities q FULL JOIN "StockValuation" v USING ("companyId","branchId","productId");
+SELECT 'orphan_operations',count(*) FROM "StockOperation" WHERE action IN ('pos.reserve','pos.issue') AND result IS NULL;
+SELECT 'incorrect_journal_debit',count(*) FROM "PosSale" s
+JOIN "FinancialPosEvent" e ON (e."companyId",e."branchId",e."saleId")=(s."companyId",s."branchId",s.id)
+WHERE s.total=.20 AND s.state='COMPLETED' AND e.kind IN ('SALE','SALE_COST') AND NOT EXISTS (
+ SELECT 1 FROM "FinancialLine" l WHERE (l."companyId",l."branchId",l."journalId")=(e."companyId",e."branchId",e."journalId")
+ AND l.side='DEBIT' GROUP BY l."journalId" HAVING sum(l.amount)=CASE WHEN e.kind='SALE' THEN .20 ELSE .03 END);
+SELECT 'duplicate_issues', count(*) FROM (
+ SELECT "companyId","branchId","issuedId" FROM "PosAllocation" WHERE "issuedId" IS NOT NULL
+ GROUP BY 1,2,3 HAVING count(*)>1
+) repeated;
+\endif
 COMMIT;

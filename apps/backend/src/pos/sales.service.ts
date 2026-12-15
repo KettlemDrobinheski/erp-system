@@ -331,20 +331,22 @@ export class PosSalesService {
     const rows = [];
     const now = new Date();
     // Uma linha por item, inclusive quando o mesmo produto usa unidades ou faixas diferentes.
-    const requested = input.items.map(({ productId, unitId, quantity }, idx) => ({ idx, productId, unitId, quantity }));
+    const requested = input.items.map(({ productId, unitId, quantity, locationId }, idx) => ({ idx, productId, unitId, quantity, locationId }));
     const catalog = await measurePos('pos.product.catalog', () => db.$queryRaw<{
-      idx: number; id: string; name: string; defaultPrice: Money | null; sellingMode: string; baseUnitId: string;
+      idx: number; id: string; locationId: string | null; name: string; defaultPrice: Money | null; sellingMode: string; baseUnitId: string;
       trackStock: boolean; disabledAt: Date | null; unitId: string | null; factor: Money | null;
       tierId: string | null; tierPrice: Money | null;
       available: boolean | null; branchPrice: Money | null; promotionId: string | null; promotionPrice: Money | null;
     }[]>`
-      SELECT req.idx, p.id, p.name, p."defaultPrice", p."sellingMode"::text, p."baseUnitId", p."trackStock",
+      SELECT req.idx, location.id AS "locationId", p.id, p.name, p."defaultPrice", p."sellingMode"::text, p."baseUnitId", p."trackStock",
         u.id AS "unitId", f.factor, tier.id AS "tierId", tier.price AS "tierPrice",
         p."disabledAt", bp.available, bp.price AS "branchPrice",
         promo.id AS "promotionId", promo.price AS "promotionPrice"
       FROM jsonb_to_recordset(${JSON.stringify(requested)}::jsonb)
-        AS req(idx int, "productId" uuid, "unitId" uuid, quantity numeric)
+        AS req(idx int, "productId" uuid, "unitId" uuid, quantity numeric, "locationId" uuid)
       JOIN "Product" p ON p."companyId" = ${companyId}::uuid AND p.id = req."productId"
+      LEFT JOIN "StockLocation" location ON (location."companyId", location."branchId", location.id)
+        = (p."companyId", ${branchId}::uuid, req."locationId") AND location."disabledAt" IS NULL
       LEFT JOIN "MeasureUnit" u ON u."companyId" = p."companyId"
         AND u.id = coalesce(req."unitId", p."baseUnitId") AND u."disabledAt" IS NULL
       LEFT JOIN "ProductConversion" pc ON (pc."companyId", pc."productId", pc."unitId") = (p."companyId", p.id, u.id)
@@ -375,7 +377,7 @@ export class PosSalesService {
       const measures = { quantity, unitId: line.unitId ?? product.baseUnitId, factor: product.factor,
         baseQuantity: convert(quantity, product.factor) };
       if (product.sellingMode === 'UNIT' && !measures.baseQuantity.isInteger()) throw new BadRequestException('Produto exige unidades inteiras.');
-      if (line.locationId) await this.ledger.location(db, companyId, branchId, line.locationId);
+      if (line.locationId && !product.locationId) throw new NotFoundException('Localização indisponível.');
       const tier = line.manualPrice === undefined && product.tierId
         ? { id: product.tierId, price: product.tierPrice! } : null;
       const unitPrice = line.manualPrice !== undefined ? new Decimal(line.manualPrice)
