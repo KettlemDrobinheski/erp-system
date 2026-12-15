@@ -1395,7 +1395,7 @@ describe.skipIf(!url)('PDV HTTP', () => {
     expect(actions.reduce((sum, row) => sum.plus(row.amount), new Decimal(0)).toFixed(2)).toBe('2.00');
 
     const role = await db.role.findFirstOrThrow({ where: { companyId: address.companyId, kind: 'CASHIER' } });
-    const terminals: { user: typeof owner; sessionId: string }[] = [];
+    const terminals: { user: Awaited<ReturnType<typeof actor>>; sessionId: string }[] = [];
     for (let i = 0; i < 20; i += 4) {
       const batch = await Promise.all(Array.from({ length: 4 }, async (_, index) => {
         const user = await actor();
@@ -1418,6 +1418,18 @@ describe.skipIf(!url)('PDV HTTP', () => {
         // Sustained runs can exhaust the small inventory used by the functional scenario.
         await post(local + '/inventory/', 'entries', { productId: item.id, quantity: '100', cost: '3',
           justification: 'Estoque para o ensaio financeiro sustentado' });
+      }
+      if (process.env.POS_GROWTH_VOLUME) {
+        const { seedGrowth } = await import('./growth.js');
+        const sample = await prepared('0.010');
+        await post(pos, salePath(sample.id, 'payments'), { kind: 'CASH', value: '0.20', tendered: '0.20' });
+        await post(pos, salePath(sample.id, 'finalize'), { revision: sample.revision });
+        await seedGrowth(url!, process.env.POS_GROWTH_VOLUME, sample.id);
+        // The fixture can outlive the access token. Rotate through normal authentication
+        // before the snapshot, without changing session lifetimes or timed requests.
+        for (const user of [ownerOfFinance, reviewerOfFinance, ...terminals.map(t => t.user)]) {
+          Object.assign(user, await app.get(AuthService).refresh(user.refreshToken));
+        }
       }
       // Only enable on a dedicated benchmark database with pg_stat_statements.
       const sqlSnapshot = async () => {
@@ -1595,7 +1607,7 @@ describe.skipIf(!url)('PDV HTTP', () => {
     expect(await db.financialPosEvent.count({ where: { ...scoped, kind: 'SALE' } })).toBe(0);
     await post(branchFinance, 'external-receivables/' + legacy.id + '/' + legacyPix.id + '/settle',
       { date: today, reference: 'PIX-LEGADO-LIQ', gross: '2', fee: '0', description: 'Saldo conciliado' });
-  }, 150_000 + financeLoadSeconds * 4000);
+  }, 150_000 + financeLoadSeconds * 4000 + (process.env.POS_GROWTH_VOLUME ? 7_200_000 : 0));
 
   it('isola recursos de estoque e ordena carrinhos concorrentes entre processos', async () => {
     const root = (await app.getUrl()) + '/api/v1/companies/' + company;
