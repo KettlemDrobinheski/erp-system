@@ -110,7 +110,7 @@ export class PosPaymentsService {
 
   prepare(ctx: PosContext, id: string, input: RevisionDto, key?: string) {
     return this.scope.write(ctx, 'pos.payments.record', key, 'sale.prepare', { id, ...input }, async (db, current) => {
-      const sale = await this.scope.lockOperatorSale(db, current, id);
+      const sale = this.scope.operatorSale(current, id);
       if (sale.state !== 'DRAFT' || sale.revision !== input.revision) throw new ConflictException('Revisão indisponível.');
       const granular = !!current.lockProducts;
       await current.lockProducts?.();
@@ -259,7 +259,7 @@ export class PosPaymentsService {
 
   finalize(ctx: PosContext, id: string, input: RevisionDto, key?: string) {
     return this.scope.write(ctx, 'pos.sales.complete', key, 'sale.completed', { id, ...input }, async (db, current) => {
-      const sale = await this.scope.lockOperatorSale(db, current, id);
+      const sale = this.scope.operatorSale(current, id);
       this.ready(sale);
       if (sale.revision !== input.revision) throw new ConflictException('Revisão da venda incompatível.');
       const scope = scopeKey(current);

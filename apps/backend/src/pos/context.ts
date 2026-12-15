@@ -8,17 +8,25 @@ import { audit } from '../organization/audit';
 import { PrismaService } from '../prisma/prisma.service';
 import { measurePos, measureSync, posTimingsEnabled, recordPosTiming } from './timings';
 import { PosOverloadedException } from './http-errors';
-import { admitStock, lockProducts, RetryCompanyStock } from './stock-lock';
+import { lockProducts, RetryCompanyStock } from './stock-lock';
 
 export type Db = Prisma.TransactionClient;
 interface SaleAudit { entityId: string; action: string; changes: Prisma.InputJsonObject }
-export interface PosContext { tenant: TenantContext; branchId: string; lockProducts?: () => Promise<void>; finalAudit?: SaleAudit }
+export interface PosContext {
+  tenant: TenantContext;
+  branchId: string;
+  lockProducts?: () => Promise<void>;
+  finalAudit?: SaleAudit;
+  // Populated only on a fresh context inside runWrite's transaction.
+  operatorSale?: LockedSale & { terminalId: string };
+  nextNumber?: number;
+}
 interface WriteLane { tail: Promise<unknown>; pending: number }
 interface CompanyWrites { pending: number; lanes: Map<number, WriteLane> }
 type PaymentSale = Pick<PosSale, 'id' | 'sessionId' | 'operatorId' | 'state' | 'preparedUntil' | 'total'>;
 export type LockedSale = PaymentSale & Pick<PosSale, 'companyId' | 'customerId' | 'buyerId' | 'revision'
   | 'subtotal' | 'discounts' | 'surcharge' | 'cart' | 'approvedRevision' | 'approvedById' | 'approvalUntil'>;
-type SharedWrite = { resource: 'sequence' } | { resource: 'stock'; saleId: string } | { resource: 'payment'; saleId: string };
+type SharedWrite = { resource: 'sequence'; sessionId: string } | { resource: 'stock'; saleId: string } | { resource: 'payment'; saleId: string };
 export const CurrentPos = createParamDecorator((_: unknown, context: ExecutionContext): PosContext => {
   const request = context.switchToHttp().getRequest<{ tenant: TenantContext; params: { branchId: string } }>();
   return { tenant: request.tenant, branchId: request.params.branchId.toLowerCase() };
@@ -47,8 +55,8 @@ export class PosScope implements BeforeApplicationShutdown {
   }
 
   write<T extends Prisma.InputJsonObject>(ctx: PosContext, permission: PermissionKey, key: string | undefined, action: string,
-    payload: object, execute: (db: Db, current: PosContext) => Promise<T>, resource?: 'sequence' | { resource: 'stock'; saleId: string }): Promise<T> {
-    return this.runWrite(ctx, permission, key, action, payload, execute, resource === 'sequence' ? { resource } : resource);
+    payload: object, execute: (db: Db, current: PosContext) => Promise<T>, resource?: Exclude<SharedWrite, { resource: 'payment' }>): Promise<T> {
+    return this.runWrite(ctx, permission, key, action, payload, execute, resource);
   }
 
   async lockSale(db: Db, ctx: PosContext, saleId: string) {
@@ -60,45 +68,51 @@ export class PosScope implements BeforeApplicationShutdown {
     return sale;
   }
 
-  // Sessões são alteradas sob o bloqueio exclusivo da empresa. Bloqueie apenas a venda,
-  // mantendo a mesma ordem de recursos da preparação e da conclusão.
-  async lockOperatorSale(db: Db, ctx: PosContext, saleId: string) {
-    type Row = LockedSale & { sessionState: string; sessionOperator: string; terminalId: string };
-    const [sale] = await measurePos('pos.sale.row-lock', () => db.$queryRaw<Row[]>`
-      SELECT s."companyId", s.id, s."sessionId", s."operatorId", s.state::text, s."preparedUntil", s.total,
-        s."customerId", s."buyerId", s.revision, s.subtotal, s.discounts, s.surcharge, s.cart,
-        s."approvedRevision", s."approvedById", s."approvalUntil", t.state::text AS "sessionState",
-        t."operatorId" AS "sessionOperator", t."terminalId"
-      FROM "PosSale" s
-      JOIN "PosSession" t ON (t."companyId", t."branchId", t.id) = (s."companyId", s."branchId", s."sessionId")
-      WHERE s."companyId" = ${ctx.tenant.companyId}::uuid AND s."branchId" = ${ctx.branchId}::uuid
-        AND s.id = ${saleId}::uuid FOR UPDATE OF s`);
-    if (!sale) throw new NotFoundException('Venda indisponível.');
-    if (measureSync('pos.session.check', () => sale.sessionState !== 'OPEN')) throw new ConflictException('Sessão fora do estado necessário.');
-    own(ctx, sale.sessionOperator);
-    own(ctx, sale.operatorId);
-    return sale;
+  operatorSale(ctx: PosContext, id: string) {
+    if (ctx.operatorSale?.id !== id.toLowerCase()) throw new Error('Venda sem bloqueio transacional.');
+    return ctx.operatorSale;
   }
 
   recordPayment<T extends Prisma.InputJsonObject>(ctx: PosContext, saleId: string, key: string | undefined,
     payment: object, execute: (db: Db, current: PosContext, sale: PaymentSale & { terminalId: string }) => Promise<T>): Promise<T> {
     return this.runWrite(ctx, 'pos.payments.record', key, 'payment.record', { ...payment, id: saleId },
-      async (db, current) => execute(db, current, await this.lockOperatorSale(db, current, saleId)), { resource: 'payment', saleId });
+      (db, current) => execute(db, current, this.operatorSale(current, saleId)), { resource: 'payment', saleId });
   }
 
-  private async sequenceAdmission(db: Db, ctx: PosContext, key: string) {
-    const company = ctx.tenant.companyId;
-    const lock = 'erp.pos.sequence:' + company + ':' + ctx.branchId;
-    // Read the command after its lock. Acquire the sequence only on a miss.
-    // The next statement reads max(number) with a fresh snapshot after waiting.
-    const [previous] = await measurePos('pos.sequence.admission', () => db.$queryRaw<{
-      actorId: string | null; fingerprint: string | null; result: Prisma.JsonValue;
-    }[]>`
-      SELECT c."actorId", c.fingerprint, c.result,
-        CASE WHEN c.key IS NULL THEN pg_advisory_xact_lock(hashtextextended(${lock}, 0))::text END AS held
-      FROM (SELECT ${company}::uuid AS company) t
-      LEFT JOIN "PosCommand" c ON c."companyId" = t.company AND c.key = ${key}`);
-    return previous.actorId ? previous : null;
+  private async admitCommand(db: Db, ctx: PosContext, key: string, shared: SharedWrite, exclusive: boolean) {
+    type Row = LockedSale & {
+      previousActor: string | null; fingerprint: string | null; result: Prisma.JsonValue;
+      granular: boolean; sessionOperator: string | null; sessionState: string | null; terminalId: string; latest: number | null;
+    };
+    const target = shared.resource === 'sequence' ? shared.sessionId : shared.saleId;
+    const [row] = await measurePos('pos.command.admission', () => db.$queryRaw<Row[]>`
+      SELECT previous_actor AS "previousActor", previous_hash AS fingerprint, previous_result AS result, granular,
+        session_operator AS "sessionOperator", session_state AS "sessionState", terminal_id AS "terminalId", latest,
+        (locked_sale)."companyId", (locked_sale).id, (locked_sale)."sessionId", (locked_sale)."operatorId",
+        (locked_sale).state::text, (locked_sale)."preparedUntil", (locked_sale).total,
+        (locked_sale)."customerId", (locked_sale)."buyerId", (locked_sale).revision,
+        (locked_sale).subtotal, (locked_sale).discounts, (locked_sale).surcharge, (locked_sale).cart,
+        (locked_sale)."approvedRevision", (locked_sale)."approvedById", (locked_sale)."approvalUntil"
+      FROM "admit_pos_command"(${ctx.tenant.companyId}::uuid, ${ctx.branchId}::uuid, ${key}::text,
+        ${shared.resource}::text, ${target}::uuid, ${exclusive}::boolean)`);
+    if (!row) throw new NotFoundException('Filial indisponível.');
+    if (row.previousActor) {
+      return { record: { actorId: row.previousActor, fingerprint: row.fingerprint, result: row.result }, granular: false };
+    }
+    if (!row.sessionOperator) {
+      throw new NotFoundException(shared.resource === 'sequence' ? 'Sessão indisponível.' : 'Venda indisponível.');
+    }
+    if (measureSync('pos.session.check', () => row.sessionState !== 'OPEN')) {
+      throw new ConflictException('Sessão fora do estado necessário.');
+    }
+    own(ctx, row.sessionOperator);
+    if (shared.resource === 'sequence') {
+      ctx.nextNumber = (row.latest ?? 0) + 1;
+    } else {
+      own(ctx, row.operatorId);
+      ctx.operatorSale = row;
+    }
+    return { record: null, granular: row.granular };
   }
 
   private runWrite<T extends Prisma.InputJsonObject>(ctx: PosContext, permission: PermissionKey, key: string | undefined, action: string,
@@ -110,24 +124,11 @@ export class PosScope implements BeforeApplicationShutdown {
     let acquiredAt: number | undefined;
     const write = (exclusive = false) => this.auth.write(ctx.tenant, permission, async (db, tenant) => {
       const current: PosContext = { branchId: ctx.branchId, tenant };
-      if (shared) {
-        // The command key is company-wide, even when it refers to another sale.
-        const commandKey = 'erp.pos.command:' + tenant.companyId + ':' + key;
-        const [branch] = await measurePos('pos.command-lock', () => db.$queryRaw<{ id: string }[]>`
-          SELECT pg_advisory_xact_lock(hashtextextended(${commandKey}, 0))::text, id
-          FROM "Branch" WHERE "companyId" = ${tenant.companyId}::uuid AND id = ${current.branchId}::uuid
-            AND "disabledAt" IS NULL`);
-        if (!branch) throw new NotFoundException('Filial indisponível.');
-      } else {
-        await this.activeBranch(db, current);
-      }
       const where = { companyId_key: { companyId: tenant.companyId, key } };
-      const admission = shared?.resource === 'stock' ? await measurePos('pos.stock.admission', () =>
-        admitStock(db, current, shared.saleId, key, exclusive)) : undefined;
-      const record = admission ? admission.record : shared?.resource === 'sequence'
-        ? await this.sequenceAdmission(db, current, key)
-        : await measurePos('pos.idempotency.lookup', () =>
-          db.posCommand.findUnique({ where, select: { actorId: true, fingerprint: true, result: true } }));
+      if (!shared) await this.activeBranch(db, current);
+      const admission = shared ? await this.admitCommand(db, current, key, shared, exclusive) : undefined;
+      const record = admission ? admission.record : await measurePos('pos.idempotency.lookup', () =>
+        db.posCommand.findUnique({ where, select: { actorId: true, fingerprint: true, result: true } }));
       if (record) {
         if (record.actorId !== tenant.actor.user.id || record.fingerprint !== fingerprint) {
           throw new ConflictException('Chave de idempotência já usada.');

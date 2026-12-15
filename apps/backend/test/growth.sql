@@ -1,7 +1,7 @@
 -- psql only. Run after the cash sale fixture. No triggers or constraints disabled.
 \set ON_ERROR_STOP on
 DO $$ BEGIN
- IF current_database() !~ '^growth(0|1000|10000|50000)_test$'
+ IF current_database() !~ '^growth(0|1000|10000|50000|099history)_test$'
     OR current_setting('erp.lab',true) IS DISTINCT FROM '096' THEN
    RAISE EXCEPTION 'Dedicated disposable 096 database required';
  END IF;
@@ -25,6 +25,7 @@ CREATE TEMP TABLE sales (n int,p uuid,cust uuid,x uuid,label text,k int,s uuid,i
 CREATE TEMP TABLE journals (id uuid,amt numeric,dr text,cr text,description text) ON COMMIT DELETE ROWS;
 CREATE PROCEDURE pg_temp.fill(volume int) LANGUAGE plpgsql AS $$
 BEGIN
+ IF current_database() = 'growth099history_test' AND volume <> 1000 THEN RAISE EXCEPTION 'Invalid history volume'; END IF;
  IF volume NOT IN (0,1000,10000,50000) THEN RAISE EXCEPTION 'Invalid volume'; END IF;
  FOR batch IN 1..volume/50 LOOP
  INSERT INTO goods SELECT n,gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'Teste '||lpad(n::text,6,'0')

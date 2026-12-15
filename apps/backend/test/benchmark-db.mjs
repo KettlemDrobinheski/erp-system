@@ -4,8 +4,9 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../dist/generated/prisma/client.js';
 
 const connectionString = process.env.BENCH_TEST_DATABASE_URL;
-if (!connectionString || !/^postgresql:\/\/[^/@?#]+@127\.0\.0\.1:55439\/bench_test$/.test(connectionString)) {
-  throw new Error('Use the isolated bench_test database on 127.0.0.1:55439.');
+const lab = connectionString && /^postgresql:\/\/[^/@?#]+@127\.0\.0\.1:55440\/growth099probe_test$/.test(connectionString);
+if (!lab && (!connectionString || !/^postgresql:\/\/[^/@?#]+@127\.0\.0\.1:55439\/bench_test$/.test(connectionString))) {
+  throw new Error('Expected bench_test on 55439 or growth099probe_test on 55440.');
 }
 const config = { connectionString, max: 1, connectionTimeoutMillis: 2000 };
 const pool = new pg.Pool(config);
@@ -16,7 +17,23 @@ const cases = [
   ['prisma.tx', () => prisma.$transaction((tx) => tx.$queryRaw`SELECT 1`, { isolationLevel: 'ReadCommitted' })],
 ];
 
+let adapter;
 try {
+  if (lab) {
+    const { rows: [marker] } = await pool.query("SELECT current_database() db, current_setting('erp.lab', true) lab");
+    if (marker.db !== 'growth099probe_test' || marker.lab !== '096') throw new Error('Wrong lab');
+    adapter = await new PrismaPg(config).connect();
+    cases.push(['adapter', () => adapter.queryRaw({ sql: 'SELECT 1', args: [], argTypes: [] })],
+      ['pg.tx', async () => {
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+          await client.query('SELECT 1');
+          await client.query('COMMIT');
+        } finally { client.release(); }
+      }]);
+  }
   for (const [, run] of cases) {
     for (let i = 0; i < 50; i++) await run();
   }
@@ -38,6 +55,7 @@ try {
     cases.push(cases.shift());
   }
 } finally {
+  await adapter?.dispose();
   await prisma.$disconnect();
   await pool.end();
 }

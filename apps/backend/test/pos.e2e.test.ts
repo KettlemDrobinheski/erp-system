@@ -1,3 +1,4 @@
+import { reportWal, walSnapshot } from './pos-wal';
 import { ConsoleLogger, type INestApplication } from '@nestjs/common';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { arch, cpus, platform, totalmem } from 'node:os';
@@ -628,6 +629,7 @@ describe.skipIf(!url)('PDV HTTP', () => {
     let loadErrors = 0;
     try {
       for (const { parallel, profile } of scenarios) {
+        const wal = await walSnapshot(db);
         takePosTimings();
         if (replica) await replica.metrics();
         const latencies: number[] = [];
@@ -785,7 +787,7 @@ describe.skipIf(!url)('PDV HTTP', () => {
         const percentile = (values: number[], p: number) => values.length ? Number([...values].sort((a, b) => a - b)[Math.ceil(values.length * p) - 1].toFixed(1)) : null;
         console.log('POS_LOAD ' + JSON.stringify({ profile, parallel, attempts, sales: latencies.length, seconds: Number(elapsed.toFixed(2)),
           errors, retries, firstErrors, lastErrors, recoveredCommands,
-          salesPerSec: Number((latencies.length / elapsed).toFixed(2)), p50: percentile(latencies, 0.50), p95: percentile(latencies, 0.95),
+          salesPerSec: Number((latencies.length / elapsed).toFixed(2)), p50: percentile(latencies, 0.50), p99: percentile(latencies, 0.99), p95: percentile(latencies, 0.95),
           httpP99: calls.length >= 100 ? percentile(calls, 0.99) : null, peakConnections, peakLocks, lockSamples,
           deadlocks: Number(sample.deadlocks - baseline.deadlocks), cpuSeconds: Number(((cpu.user + cpu.system) / 1e6).toFixed(2)),
           rssMiB: Math.round(process.memoryUsage.rss() / 2 ** 20) }));
@@ -803,6 +805,7 @@ describe.skipIf(!url)('PDV HTTP', () => {
         if (process.env.POS_TIMINGS === '1') {
           console.log('POS_TIMINGS ' + JSON.stringify({ profile, parallel, local: takePosTimings(), replica: await replica?.metrics() }));
         }
+        reportWal(parallel, wal, await walSnapshot(db));
         loadErrors += errors;
         expectedIssues += latencies.length;
       }
@@ -1449,6 +1452,7 @@ describe.skipIf(!url)('PDV HTTP', () => {
         return row;
       };
       for (const count of [1, 5, 10, 20]) {
+        const wal = await walSnapshot(db);
         const before = await sqlSnapshot();
         takePosTimings();
         if (posTimingsEnabled() && 'metrics' in replica) await replica.metrics();
@@ -1501,6 +1505,7 @@ describe.skipIf(!url)('PDV HTTP', () => {
         probe = undefined;
         const local = takePosTimings();
         const remote = 'metrics' in replica ? await replica.metrics() as { timings: typeof local } : undefined;
+        reportWal(count, wal, await walSnapshot(db));
         const after = await sqlSnapshot();
         expect(completed.length).toBeGreaterThanOrEqual(count);
         const events = await db.financialPosEvent.groupBy({ by: ['kind'], where: { ...address,
@@ -1727,6 +1732,15 @@ describe.skipIf(!url)('PDV HTTP', () => {
           },
         };
       };
+      const createKey = randomUUID();
+      const payload = { sessionId: stations[0].sessionId, items: [{ productId: a, quantity: '0.100' }] };
+      const [created, replayed] = await Promise.all([base, remote].map(endpoint =>
+        call('sales', 'POST', 201, payload, stations[0].user, createKey, endpoint)));
+      expect(replayed).toEqual(created);
+      expect(await db.auditEvent.count({ where: { companyId: company, entityId: created.id, action: 'pos.sale.create' } })).toBe(1);
+      await call('sales', 'POST', 409, { ...payload, items: [{ productId: b, quantity: '0.100' }] },
+        stations[0].user, createKey, remote);
+      await call('sales', 'POST', 409, payload, stations[1].user, createKey, remote);
       const pair = await Promise.all([cart(0, [a]), cart(1, [b]), cart(3, [a])]);
       let blocked: Promise<Response> | undefined;
       try {

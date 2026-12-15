@@ -124,24 +124,14 @@ export class PosSalesService {
   create(ctx: PosContext, input: CreateSaleDto, key?: string) {
     return this.scope.write(ctx, 'sales.create', key, 'sale.create', input, async (db, current) => {
       const where = scopeKey(current);
-      const [opening] = await measurePos('pos.session.sequence', () => db.$queryRaw<{
-        operatorId: string; state: string; latest: number | null;
-      }[]>`
-        SELECT s."operatorId", s.state::text, (
-          SELECT max(v.number) FROM "PosSale" v
-          WHERE (v."companyId", v."branchId") = (s."companyId", s."branchId")
-        ) AS latest FROM "PosSession" s
-        WHERE s."companyId" = ${where.companyId}::uuid AND s."branchId" = ${where.branchId}::uuid AND s.id = ${input.sessionId}::uuid`);
-      if (!opening) throw new NotFoundException('Sessão indisponível.');
-      if (opening.state !== 'OPEN') throw new ConflictException('Sessão fora do estado necessário.');
-      own(current, opening.operatorId);
+      if (current.nextNumber === undefined) throw new Error('Venda sem sequência transacional.');
       const priced = await this.price(db, current, input);
       const sale = await db.posSale.create({ data: { ...where, ...priced.sums, sessionId: input.sessionId,
-        operatorId: actor(current), number: (opening.latest ?? 0) + 1, customerId: input.customerId, buyerId: input.buyerId,
+        operatorId: actor(current), number: current.nextNumber, customerId: input.customerId, buyerId: input.buyerId,
         cart: this.persistCart(input), reason: input.reason === undefined ? null : safePosNote(input.reason) } });
       await this.saveLines(db, current, sale.id, priced.lines);
       return auditedResult(current, sale.id, 'sale.create', { total: sale.total.toFixed(2), revision: sale.revision }, saleView(sale));
-    }, 'sequence');
+    }, { resource: 'sequence', sessionId: input.sessionId });
   }
 
   change(ctx: PosContext, id: string, input: ModifySaleDto, key?: string) {

@@ -119,3 +119,23 @@ it('limita as quatro filas locais de pagamento com o mesmo orçamento empresaria
   await scope.write(ctx, 'sales.create', 'legacy-after', 'test', {}, async () => ({}));
   expect(writer).toHaveBeenCalledTimes(65);
 });
+
+it('isola as amostras de commit por janela e exige diagnóstico explícito', () => {
+  const key = 'db.transaction.commit';
+  vi.stubEnv('POS_TIMINGS', '1');
+  vi.stubEnv('POS_WAL_DIAGNOSTICS', undefined);
+  try {
+    recordPosTiming(key, 7);
+    expect(takePosTimings()[key]).not.toHaveProperty('samples');
+    vi.stubEnv('POS_WAL_DIAGNOSTICS', '1');
+    recordPosTiming(key, 1.2345);
+    recordPosTiming(key, 6);
+    const first = takePosTimings();
+    recordPosTiming(key, 9);
+    expect(takePosTimings()[key].samples).toEqual([9]);
+    expect(first[key].samples).toEqual([1.234, 6]);
+  } finally {
+    vi.unstubAllEnvs();
+    takePosTimings();
+  }
+});

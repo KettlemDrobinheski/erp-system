@@ -1,7 +1,7 @@
 \set ON_ERROR_STOP on
 BEGIN READ ONLY;
 DO $$ BEGIN
- IF current_database() !~ '^growth(0|1000|10000|50000|098[ab][123])_test$'
+ IF current_database() !~ '^growth(0|1000|10000|50000|098[ab][123]|099([ab][123]|history|mix[125]))_test$'
     OR current_setting('erp.lab',true) IS DISTINCT FROM '096' THEN
    RAISE EXCEPTION 'Dedicated disposable 096 database required';
  END IF;
@@ -42,9 +42,22 @@ SELECT 'valuation',count(*),count(*) FILTER(WHERE (v.quantity,v.average,v.value)
  LEFT JOIN "StockValuation" v ON (v."companyId",v."branchId",v."productId")=(x."companyId",x."branchId",x."productId")
  WHERE p."internalCode" ~ '^G[0-9]+$';
 SELECT 'deadlocks',deadlocks FROM pg_stat_database WHERE datname=current_database();
--- In the 09.8 fixture there are no transfers in transit.
-SELECT current_database() ~ '^growth098[ab][123]_test$' AS pos_batch \gset
+-- In the 09.8 and 09.9 fixtures there are no transfers in transit.
+SELECT current_database() ~ '^growth(098[ab][123]|099([ab][123]|history|mix[125]))_test$' AS pos_batch \gset
 \if :pos_batch
+WITH paid AS (
+ SELECT s."companyId",s."branchId",s.id,s.total,
+   -- The opening fixture imports a legacy sale with credit recorded only as an obligation.
+   coalesce(sum(p.amount) FILTER (WHERE p.state IN ('INTERNAL','MANUAL_CONFIRMED','REFUND_PENDING','REFUNDED')),0)
+   + CASE WHEN s.cart='[]'::jsonb AND count(*) FILTER (WHERE p.kind='STORE_CREDIT')=0 THEN
+     coalesce((SELECT o.original FROM "PosCreditObligation" o
+       WHERE (o."companyId",o."branchId",o."saleId")=(s."companyId",s."branchId",s.id)),0)
+     ELSE 0 END AS gross
+ FROM "PosSale" s LEFT JOIN "PosPayment" p
+ ON (s."companyId",s."branchId",s.id)=(p."companyId",p."branchId",p."saleId")
+ WHERE s.state='COMPLETED' GROUP BY 1,2,3,4,s.cart
+)
+SELECT 'gross_payments',count(*),count(*) FILTER (WHERE gross IS DISTINCT FROM total) FROM paid;
 WITH quantities AS (
  SELECT "companyId","branchId","productId",sum(free+reserved+blocked+checking) qty
  FROM "StockPosition" GROUP BY 1,2,3
