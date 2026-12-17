@@ -69,6 +69,8 @@ model User {
   stockCountSecond         StockCountLine[]      @relation("StockCountSecond")
   stockTransfers           StockTransfer[]       @relation("StockTransferActor")
   stockTransfersApproved   StockTransfer[]       @relation("StockTransferApprover")
+  purchaseRequests              PurchaseRequest[]           @relation("PurchaseRequestRequester")
+  purchaseOrders                PurchaseOrder[]             @relation("PurchaseOrderCreator")
 }
 
 enum RoleKind {
@@ -149,6 +151,9 @@ model Branch {
   stockLocations  StockLocation[]
   stockValuations StockValuation[]
   stockCounts     StockCount[]
+
+  purchaseRequests PurchaseRequest[]
+  purchaseOrders   PurchaseOrder[]
 
   @@id([companyId, id])
   @@unique([companyId, code])
@@ -336,6 +341,9 @@ model MeasureUnit {
   supplierProducts SupplierProduct[]
   stockMovements   StockMovement[]
 
+  purchaseRequestItems PurchaseRequestItem[]
+  purchaseOrderItems   PurchaseOrderItem[]
+
   @@id([companyId, id])
   @@unique([companyId, code])
 }
@@ -385,6 +393,9 @@ model Product {
   stockLots         StockLot[]
   stockCounts       StockCount[]
   stockPolicy       StockProductPolicy?
+
+  purchaseRequestItems PurchaseRequestItem[]
+  purchaseOrderItems   PurchaseOrderItem[]
 
   @@id([companyId, id])
   @@unique([companyId, internalCode])
@@ -577,6 +588,8 @@ model Supplier {
   branches         SupplierBranch[]
   history          SupplierHistory[]
   stockOperations   StockOperation[]
+
+  orders PurchaseOrder[]
 
   @@id([companyId, id])
   @@unique([companyId, code])
@@ -2534,4 +2547,145 @@ model FinancialExternalOffset {
   @@unique([companyId, branchId, reversalOfId])
   @@index([companyId, branchId, sourceSaleId, sourcePaymentId])
   @@index([companyId, branchId, targetSaleId, targetPaymentId])
+}
+
+enum PurchaseRequestState {
+  DRAFT
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+  CANCELLED
+  CONVERTED
+}
+
+enum PurchaseOrderState {
+  DRAFT
+  PENDING_APPROVAL
+  APPROVED
+  SENT
+  PARTIALLY_RECEIVED
+  RECEIVED
+  CANCELLED
+}
+
+enum PurchaseReceiptState {
+  DRAFT
+  CHECKING
+  CONFIRMED
+  CANCELLED
+  REVERSED
+}
+
+enum PurchaseApprovalDecision {
+  APPROVED
+  REJECTED
+}
+
+model PurchaseRequest {
+  companyId     String               @db.Uuid
+  branchId      String               @db.Uuid
+  id            String               @default(uuid()) @db.Uuid
+  number        String               @db.VarChar(40)
+  state         PurchaseRequestState @default(DRAFT)
+  requestedById String               @db.Uuid
+  justification String?              @db.VarChar(1000)
+  requiredAt    DateTime?            @db.Timestamptz(3)
+  submittedAt   DateTime?            @db.Timestamptz(3)
+  createdAt     DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime             @updatedAt @db.Timestamptz(3)
+
+  branch Branch @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+
+  requestedBy User @relation("PurchaseRequestRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+
+  items  PurchaseRequestItem[]
+  orders PurchaseOrder[]
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, number])
+  @@index([companyId, branchId, state])
+  @@index([requestedById])
+}
+
+model PurchaseRequestItem {
+  companyId     String   @db.Uuid
+  branchId      String   @db.Uuid
+  id            String   @default(uuid()) @db.Uuid
+  requestId     String   @db.Uuid
+  productId     String   @db.Uuid
+  unitId        String   @db.Uuid
+  quantity      Decimal  @db.Decimal(20, 6)
+  estimatedCost Decimal? @db.Decimal(18, 4)
+  notes         String?  @db.VarChar(500)
+  createdAt     DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime @updatedAt @db.Timestamptz(3)
+
+  request PurchaseRequest @relation(fields: [companyId, branchId, requestId], references: [companyId, branchId, id], onDelete: Restrict)
+  product Product         @relation(fields: [companyId, productId], references: [companyId, id], onDelete: Restrict)
+  unit    MeasureUnit     @relation(fields: [companyId, unitId], references: [companyId, id], onDelete: Restrict)
+
+  @@id([companyId, branchId, id])
+  @@index([companyId, branchId, requestId])
+  @@index([companyId, productId])
+  @@index([companyId, unitId])
+}
+
+model PurchaseOrder {
+  companyId   String             @db.Uuid
+  branchId    String             @db.Uuid
+  id          String             @default(uuid()) @db.Uuid
+  number      String             @db.VarChar(40)
+  supplierId  String             @db.Uuid
+  requestId   String?            @db.Uuid
+  createdById String             @db.Uuid
+  state       PurchaseOrderState @default(DRAFT)
+  subtotal    Decimal            @default(0) @db.Decimal(18, 2)
+  discount    Decimal            @default(0) @db.Decimal(18, 2)
+  freight     Decimal            @default(0) @db.Decimal(18, 2)
+  total       Decimal            @default(0) @db.Decimal(18, 2)
+  expectedAt  DateTime?          @db.Timestamptz(3)
+  sentAt      DateTime?          @db.Timestamptz(3)
+  notes       String?            @db.VarChar(1000)
+  createdAt   DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime           @updatedAt @db.Timestamptz(3)
+
+  branch    Branch           @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: Restrict)
+  supplier  Supplier         @relation(fields: [companyId, supplierId], references: [companyId, id], onDelete: Restrict)
+  request   PurchaseRequest? @relation(fields: [companyId, branchId, requestId], references: [companyId, branchId, id], onDelete: Restrict)
+  createdBy User             @relation("PurchaseOrderCreator", fields: [createdById], references: [id], onDelete: Restrict)
+
+  items PurchaseOrderItem[]
+
+  @@id([companyId, branchId, id])
+  @@unique([companyId, branchId, number])
+  @@index([companyId, branchId, state])
+  @@index([companyId, supplierId])
+  @@index([companyId, branchId, requestId])
+  @@index([createdById])
+}
+
+model PurchaseOrderItem {
+  companyId        String   @db.Uuid
+  branchId         String   @db.Uuid
+  id               String   @default(uuid()) @db.Uuid
+  orderId          String   @db.Uuid
+  productId        String   @db.Uuid
+  unitId           String   @db.Uuid
+  quantity         Decimal  @db.Decimal(20, 6)
+  receivedQuantity Decimal  @default(0) @db.Decimal(20, 6)
+  unitCost         Decimal  @db.Decimal(18, 4)
+  discount         Decimal  @default(0) @db.Decimal(18, 2)
+  total            Decimal  @db.Decimal(18, 2)
+  notes            String?  @db.VarChar(500)
+  createdAt        DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime @updatedAt @db.Timestamptz(3)
+
+  order   PurchaseOrder @relation(fields: [companyId, branchId, orderId], references: [companyId, branchId, id], onDelete: Restrict)
+  product Product       @relation(fields: [companyId, productId], references: [companyId, id], onDelete: Restrict)
+  unit    MeasureUnit   @relation(fields: [companyId, unitId], references: [companyId, id], onDelete: Restrict)
+
+  @@id([companyId, branchId, id])
+  @@index([companyId, branchId, orderId])
+  @@index([companyId, productId])
+  @@index([companyId, unitId])
 }
