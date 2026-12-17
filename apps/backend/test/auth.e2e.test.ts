@@ -3,7 +3,8 @@ import { JwtService } from '@nestjs/jwt';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApplication } from '../src/application';
-import type { TokensDto } from '../src/auth/auth.dto';
+import type { AuthUserDto, TokensDto } from '../src/auth/auth.dto';
+import { AuthService } from '../src/auth/auth.service';
 import { hashPassword } from '../src/auth/password';
 import type { Session } from '../src/generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
@@ -72,7 +73,26 @@ describe('Autenticação HTTP', () => {
   });
 
   function mockDatabase() {
+    const normalize = (sql: string) => sql.trim().replace(/\s+/g, ' ');
+    const activeSessionSql = normalize(`
+      SELECT u.id, u.email, s.id AS "sessionId" FROM "Session" s
+      JOIN "User" u ON u.id = s."userId"
+      WHERE s.id = ?::uuid AND u.id = ?::uuid
+        AND s."expiresAt" > ? AND s."revokedAt" IS NULL AND u."disabledAt" IS NULL
+    `);
     const mock = {
+      $queryRaw(parts: TemplateStringsArray, ...values: unknown[]): (AuthUserDto & { sessionId: string })[] {
+        const [sid, sub, now] = values;
+        if (!Array.isArray(parts.raw) || normalize(parts.join('?')) !== activeSessionSql
+          || values.length !== 3 || typeof sid !== 'string' || typeof sub !== 'string'
+          || !(now instanceof Date) || !Number.isFinite(now.getTime())) {
+          throw new Error('Consulta de sessão ou parâmetros inesperados no mock de autenticação.');
+        }
+        const session = sessions.get(sid);
+        if (!session || session.userId !== sub || sub !== user.id || session.expiresAt <= now
+          || session.revokedAt !== null || user.disabledAt !== null) return [];
+        return [{ id: user.id, email: user.email, sessionId: session.id }];
+      },
       user: {
         findUnique: ({ where }: { where: { email: string } }) => where.email === email ? user : null,
       },
@@ -81,12 +101,6 @@ describe('Autenticação HTTP', () => {
           const session = { ...data, id: randomUUID(), createdAt: new Date(), revokedAt: null };
           sessions.set(session.id, session);
           return session;
-        },
-        findFirst: ({ where }: { where: { id: string; userId: string; expiresAt: { gt: Date } } }) => {
-          const session = sessions.get(where.id);
-          if (session?.userId !== where.userId || session.revokedAt
-            || session.expiresAt <= where.expiresAt.gt || user.disabledAt) return null;
-          return { id: session.id, user: { id: user.id, email: user.email } };
         },
         updateManyAndReturn: ({ where, data }: {
           where: { refreshHash: string; expiresAt: { gt: Date } };
@@ -103,7 +117,8 @@ describe('Autenticação HTTP', () => {
         },
       },
     };
-    vi.spyOn(PrismaService.prototype, 'database', 'get').mockReturnValue(mock as unknown as typeof db);
+    const target: { readonly database: typeof db | typeof mock } = PrismaService.prototype;
+    vi.spyOn(target, 'database', 'get').mockReturnValue(mock);
   }
 
   function request(path: string, body?: unknown, accessToken?: string, method = body ? 'POST' : 'GET') {
@@ -123,6 +138,66 @@ describe('Autenticação HTTP', () => {
     expect(tokens.expiresIn).toBe(300);
     return tokens;
   }
+
+  function signedAccessToken(sid: string, subject: string) {
+    return new JwtService().sign({ sid }, {
+      secret, subject, issuer: 'erp-system', audience: 'erp-system-api', algorithm: 'HS256', expiresIn: 300,
+    });
+  }
+
+  it('rejeita JWT válido que aponta para a sessão de outro usuário', async () => {
+    const { accessToken } = await login();
+    const { sid } = new JwtService().decode<{ sid: string }>(accessToken);
+    const token = signedAccessToken(sid, randomUUID());
+    expect((await request('me', undefined, token)).status).toBe(401);
+  });
+
+  it('rejeita JWT válido para uma sessão inexistente mesmo com outra sessão ativa', async () => {
+    await login();
+    const token = signedAccessToken(randomUUID(), user.id);
+    expect((await request('me', undefined, token)).status).toBe(401);
+  });
+
+  it('rejeita uma sessão revogada enquanto o JWT ainda é válido', async () => {
+    const { accessToken } = await login();
+    const jwt = new JwtService();
+    const { sid } = jwt.decode<{ sid: string }>(accessToken);
+    const revokedAt = new Date();
+    if (testDatabase) {
+      await db.session.update({ where: { id: sid }, data: { revokedAt } });
+    } else {
+      const session = sessions.get(sid);
+      if (!session) throw new Error('Sessão de teste ausente.');
+      session.revokedAt = revokedAt;
+    }
+    expect(jwt.verify(accessToken, {
+      secret, algorithms: ['HS256'], issuer: 'erp-system', audience: 'erp-system-api',
+    })).toMatchObject({ sid, sub: user.id });
+    expect((await request('me', undefined, accessToken)).status).toBe(401);
+  });
+
+  it('distingue o id do usuário do sessionId de cada login', async () => {
+    if (!app) throw new Error('Aplicação de teste ausente.');
+    const auth = app.get(AuthService);
+    const ids = new Set<string>();
+    for (const { accessToken } of [await login(), await login()]) {
+      const { sid } = new JwtService().decode<{ sid: string }>(accessToken);
+      expect(await auth.authenticate(accessToken)).toEqual({ user: { id: user.id, email }, sessionId: sid });
+      expect(sid).not.toBe(user.id);
+      ids.add(sid);
+    }
+    expect(ids.size).toBe(2);
+  });
+
+  it('rejeita a reutilização do refresh token anterior e mantém o novo utilizável', async () => {
+    const { refreshToken } = await login();
+    const rotated = await request('refresh', { refreshToken });
+    expect(rotated.status).toBe(200);
+    const renewed = await rotated.json() as TokensDto;
+    expect(renewed.refreshToken).not.toBe(refreshToken);
+    expect((await request('refresh', { refreshToken })).status).toBe(401);
+    expect((await request('refresh', { refreshToken: renewed.refreshToken })).status).toBe(200);
+  });
 
   it('identifica o usuário e persiste apenas o hash do refresh token', async () => {
     const { accessToken, refreshToken } = await login();
